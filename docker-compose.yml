@@ -1,0 +1,227 @@
+version: "3.9"
+
+# SportsMate — runs with Docker Compose (`make up`) or Docker Swarm (`make swarm-up`)
+
+networks:
+  gateway-net:
+  db-net:
+  auth-net:
+  logging-net:
+
+volumes:
+  postgres-data:
+  loki-data:
+  grafana-data:
+  portainer-data:
+
+services:
+  # Kong API Gateway (manager)
+  kong:
+    image: kong:3.9
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /etc/kong/kong.yml
+      KONG_PROXY_LISTEN: "0.0.0.0:8000, 0.0.0.0:8443 ssl"
+      KONG_ADMIN_LISTEN: "0.0.0.0:8001"
+      KONG_LOG_LEVEL: info
+    volumes:
+      - ./infrastructure/kong/kong.yml:/etc/kong/kong.yml:ro
+    ports:
+      - "8000:8000"
+      - "8443:8443"
+      - "8001:8001"
+    networks:
+      - gateway-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.manager == true
+  # PostgreSQL (manager)
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: sportsmate_db
+      POSTGRES_USER: sportsmate_manager
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-sportsmate_secret}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - db-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.manager == true
+  # Adminer (manager)
+  adminer:
+    image: adminer:latest
+    ports:
+      - "8080:8080"
+    networks:
+      - db-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.manager == true
+  # Loki (manager)
+  loki:
+    image: grafana/loki:3.4.2
+    command: -config.file=/etc/loki/loki-config.yaml
+    volumes:
+      - ./infrastructure/loki/loki-config.yaml:/etc/loki/loki-config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - logging-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.manager == true
+  # Promtail (global — runs on every node)
+  promtail:
+    image: grafana/promtail:3.4.2
+    command: -config.file=/etc/promtail/promtail-config.yaml
+    volumes:
+      - ./infrastructure/promtail/promtail-config.yaml:/etc/promtail/promtail-config.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    networks:
+      - logging-net
+    deploy:
+      mode: global
+  # Grafana (manager)
+  grafana:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - logging-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.manager == true
+  # Portainer (manager)
+  portainer:
+    image: portainer/portainer-ce:lts
+    command: -H unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer-data:/data
+    ports:
+      - "9443:9443"
+      - "9000:9000"
+    networks:
+      - gateway-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.manager == true
+  # I/O Service (worker 1)
+  io-service:
+    image: ${REGISTRY:-razvan86}/io-service:${TAG:-latest}
+    build:
+      context: ./services/io-service
+    environment:
+      SERVICE_NAME: io-service
+      DATABASE_URL: postgresql://sportsmate_manager:${DB_PASSWORD:-sportsmate_secret}@postgres:5432/sportsmate_db
+    networks:
+      - gateway-net
+      - db-net
+      - auth-net
+      - logging-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.worker1 == true
+  # Auth Service (worker 1)
+  auth-service:
+    image: ${REGISTRY:-razvan86}/auth-service:${TAG:-latest}
+    build:
+      context: ./services/auth-service
+    environment:
+      SERVICE_NAME: auth-service
+      IO_BASE_URL: http://io-service:5000
+      JWT_SECRET: ${JWT_SECRET:-jwt_sportsmate_secret}
+      REFRESH_SECRET: ${REFRESH_SECRET:-jwt_sportsmate_secret_refresh}
+      JWT_EXP: "60"
+      REFRESH_EXP: "7"
+    networks:
+      - gateway-net
+      - auth-net
+      - logging-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.worker1 == true
+  # Event Service (worker 2)
+  event-service:
+    image: ${REGISTRY:-razvan86}/event-service:${TAG:-latest}
+    build:
+      context: ./services/event-service
+    environment:
+      SERVICE_NAME: event-service
+      IO_BASE_URL: http://io-service:5000
+      TRUST_BASE_URL: http://trust-service:5000
+      SOCIAL_BASE_URL: http://social-service:5000
+      JWT_SECRET: jwt_sportsmate_secret
+      TRUST_THRESHOLD: "3.0"
+      TRUST_DEFAULT_SCORE: "5.0"
+    networks:
+      - gateway-net
+      - logging-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.worker2 == true
+  # Trust Service (worker 2)
+  trust-service:
+    image: ${REGISTRY:-razvan86}/trust-service:${TAG:-latest}
+    build:
+      context: ./services/trust-service
+    environment:
+      SERVICE_NAME: trust-service
+      IO_BASE_URL: http://io-service:5000
+      TRUST_LOW_THRESHOLD: "3.0"
+    networks:
+      - gateway-net
+      - logging-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.worker2 == true
+  # Social Service (worker 2)
+  social-service:
+    image: ${REGISTRY:-razvan86}/social-service:${TAG:-latest}
+    build:
+      context: ./services/social-service
+    environment:
+      SERVICE_NAME: social-service
+      IO_BASE_URL: http://io-service:5000
+      JWT_SECRET: jwt_sportsmate_secret
+    networks:
+      - gateway-net
+      - logging-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.worker2 == true
+  # Frontend (worker 2)
+  frontend:
+    image: ${REGISTRY:-razvan86}/frontend:${TAG:-latest}
+    build:
+      context: ./frontend
+    ports:
+      - "80:80"
+    networks:
+      - gateway-net
+    deploy:
+      placement:
+        constraints:
+          - node.labels.worker2 == true

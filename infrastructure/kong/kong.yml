@@ -1,0 +1,111 @@
+_format_version: "3.0"
+
+consumers:
+  - username: sportsmate-auth
+    jwt_secrets:
+      - key: "sportsmate-auth"
+        algorithm: "HS256"
+        secret: "jwt_sportsmate_secret"
+
+services:
+  - name: status-service
+    url: http://localhost:8000
+    routes:
+      - name: status-route
+        paths:
+          - /status
+        strip_path: true
+    plugins:
+      - name: request-termination
+        config:
+          status_code: 200
+          message: "Kong is running -> SportsMate API Gateway"
+  # Auth Service (public - no JWT required). Mounted under /api so that
+  # frontend SPA routes (e.g. /auth callback in the future) never collide
+  # with backend routes when the user refreshes the page.
+  - name: auth-service
+    url: http://auth-service:5000/auth
+    routes:
+      - name: auth-routes
+        paths:
+          - /api/auth
+        strip_path: true
+  # Event Service (JWT-protected)
+  - name: event-service
+    url: http://event-service:5000/events
+    routes:
+      - name: event-routes
+        paths:
+          - /api/events
+        strip_path: true
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: "iss"
+          claims_to_verify:
+            - exp
+  # Trust Service (JWT-protected)
+  - name: trust-service
+    url: http://trust-service:5000/trust-scores
+    routes:
+      - name: trust-routes
+        paths:
+          - /api/trust-scores
+        strip_path: true
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: "iss"
+          claims_to_verify:
+            - exp
+  # Social Service (JWT-protected) - split into two service entries so each
+  # route can rewrite /api/<prefix>/... -> /<prefix>/... via the upstream URL.
+  - name: social-service-friendships
+    url: http://social-service:5000/friendships
+    routes:
+      - name: social-friendships-routes
+        paths:
+          - /api/friendships
+        strip_path: true
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: "iss"
+          claims_to_verify:
+            - exp
+  - name: social-service-messages
+    url: http://social-service:5000/messages
+    routes:
+      - name: social-messages-routes
+        paths:
+          - /api/messages
+        strip_path: true
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: "iss"
+          claims_to_verify:
+            - exp
+  # IO Service (JWT-protected) – user lookups
+  - name: io-service
+    url: http://io-service:5000
+    routes:
+      - name: io-routes
+        paths:
+          - /api/io
+        strip_path: true
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: "iss"
+          claims_to_verify:
+            - exp
+  # Frontend (public - no JWT required). Catches the SPA root and any
+  # non-/api path, which lets nginx serve index.html for deep links on refresh.
+  - name: frontend-service
+    url: http://frontend:80
+    routes:
+      - name: frontend-route
+        paths:
+          - /
+        strip_path: false
