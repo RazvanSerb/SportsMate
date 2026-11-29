@@ -29,4 +29,4 @@ idp-sportsmate/
 | **Grafana**        | `http://localhost:3000` | Monitoring dashboards |
 | **Portainer**      | `http://localhost:9000` | Docker management UI  |
 | **Monolith**       | `http://localhost:5000` | Auth, events, trust, social, data access |
-| **Frontend**       | `http://localhost:8081` | Web UI (nginx)        |
+| **Frontend**       | `http://localhost:80`   | Web UI (nginx)        |

@@ -54,7 +54,7 @@ services:
   adminer:
     image: adminer:latest
     ports:
-      - "8082:8080"
+      - "8080:8080"
     networks:
       - db-net
     deploy:
@@ -151,7 +151,7 @@ services:
     build:
       context: ./frontend
     ports:
-      - "8080:80"
+      - "80:80"
     networks:
       - gateway-net
     deploy:
