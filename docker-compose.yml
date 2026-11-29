@@ -5,7 +5,6 @@ version: "3.9"
 networks:
   gateway-net:
   db-net:
-  auth-net:
   logging-net:
 
 volumes:
@@ -55,7 +54,7 @@ services:
   adminer:
     image: adminer:latest
     ports:
-      - "8080:8080"
+      - "8082:8080"
     networks:
       - db-net
     deploy:
@@ -123,102 +122,36 @@ services:
       placement:
         constraints:
           - node.labels.manager == true
-  # I/O Service (worker 1)
-  io-service:
-    image: ${REGISTRY:-razvan86}/io-service:${TAG:-latest}
+  # Monolith (worker 1) — auth, events, trust, social, and data access in one process
+  monolith:
+    image: ${REGISTRY:-razvan86}/monolith:${TAG:-latest}
     build:
-      context: ./services/io-service
+      context: ./services
     environment:
-      SERVICE_NAME: io-service
+      SERVICE_NAME: monolith
       DATABASE_URL: postgresql://sportsmate_manager:${DB_PASSWORD:-sportsmate_secret}@postgres:5432/sportsmate_db
-    networks:
-      - gateway-net
-      - db-net
-      - auth-net
-      - logging-net
-    deploy:
-      placement:
-        constraints:
-          - node.labels.worker1 == true
-  # Auth Service (worker 1)
-  auth-service:
-    image: ${REGISTRY:-razvan86}/auth-service:${TAG:-latest}
-    build:
-      context: ./services/auth-service
-    environment:
-      SERVICE_NAME: auth-service
-      IO_BASE_URL: http://io-service:5000
       JWT_SECRET: ${JWT_SECRET:-jwt_sportsmate_secret}
       REFRESH_SECRET: ${REFRESH_SECRET:-jwt_sportsmate_secret_refresh}
       JWT_EXP: "60"
       REFRESH_EXP: "7"
+      TRUST_THRESHOLD: "3.0"
+      TRUST_DEFAULT_SCORE: "5.0"
+      TRUST_LOW_THRESHOLD: "3.0"
     networks:
       - gateway-net
-      - auth-net
+      - db-net
       - logging-net
     deploy:
       placement:
         constraints:
           - node.labels.worker1 == true
-  # Event Service (worker 2)
-  event-service:
-    image: ${REGISTRY:-razvan86}/event-service:${TAG:-latest}
-    build:
-      context: ./services/event-service
-    environment:
-      SERVICE_NAME: event-service
-      IO_BASE_URL: http://io-service:5000
-      TRUST_BASE_URL: http://trust-service:5000
-      SOCIAL_BASE_URL: http://social-service:5000
-      JWT_SECRET: jwt_sportsmate_secret
-      TRUST_THRESHOLD: "3.0"
-      TRUST_DEFAULT_SCORE: "5.0"
-    networks:
-      - gateway-net
-      - logging-net
-    deploy:
-      placement:
-        constraints:
-          - node.labels.worker2 == true
-  # Trust Service (worker 2)
-  trust-service:
-    image: ${REGISTRY:-razvan86}/trust-service:${TAG:-latest}
-    build:
-      context: ./services/trust-service
-    environment:
-      SERVICE_NAME: trust-service
-      IO_BASE_URL: http://io-service:5000
-      TRUST_LOW_THRESHOLD: "3.0"
-    networks:
-      - gateway-net
-      - logging-net
-    deploy:
-      placement:
-        constraints:
-          - node.labels.worker2 == true
-  # Social Service (worker 2)
-  social-service:
-    image: ${REGISTRY:-razvan86}/social-service:${TAG:-latest}
-    build:
-      context: ./services/social-service
-    environment:
-      SERVICE_NAME: social-service
-      IO_BASE_URL: http://io-service:5000
-      JWT_SECRET: jwt_sportsmate_secret
-    networks:
-      - gateway-net
-      - logging-net
-    deploy:
-      placement:
-        constraints:
-          - node.labels.worker2 == true
   # Frontend (worker 2)
   frontend:
     image: ${REGISTRY:-razvan86}/frontend:${TAG:-latest}
     build:
       context: ./frontend
     ports:
-      - "80:80"
+      - "8080:80"
     networks:
       - gateway-net
     deploy:

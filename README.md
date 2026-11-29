@@ -1,6 +1,6 @@
 # SportsMate -> "Organise. Play. Connect."
 
-> A microservices platform for local sports events.
+> A monolith platform for local sports events. The React app still enters through Kong. One Flask process owns auth, events, trust, social and database access.
 
 ### Project Structure
 
@@ -13,12 +13,7 @@ idp-sportsmate/
 │   ├── loki/loki-config.yaml          # Loki log aggregation config
 │   ├── promtail/promtail-config.yaml  # Promtail log collector config
 │   └── grafana/provisioning/          # Grafana datasource auto-provision
-├── services/
-│   ├── io-service/                    # Data-access layer
-│   ├── auth-service/                  # Authentication + JWT
-│   ├── event-service/                 # Event business logic
-│   ├── trust-service/                 # Trust scoring engine
-│   └── social-service/                # Friends & chat
+├── services/                          # Flask monolith: auth, events, trust, social, data access
 └── frontend/                          # React app (nginx-served)
 ```
 
@@ -33,9 +28,5 @@ idp-sportsmate/
 | **Loki**           | `http://localhost:3100` | Log aggregation       |
 | **Grafana**        | `http://localhost:3000` | Monitoring dashboards |
 | **Portainer**      | `http://localhost:9000` | Docker management UI  |
-| **io-service**     | `http://localhost:5000` | Data-access layer     |
-| **auth-service**   | `http://localhost:5000` | Authentication + JWT  |
-| **event-service**  | `http://localhost:5000` | Event business logic  |
-| **trust-service**  | `http://localhost:5000` | Trust scoring engine  |
-| **social-service** | `http://localhost:5000` | Friends & chat        |
-| **Frontend**       | `http://localhost:80`   | Web UI (nginx)        |
+| **Monolith**       | `http://localhost:5000` | Auth, events, trust, social, data access |
+| **Frontend**       | `http://localhost:8081` | Web UI (nginx)        |
