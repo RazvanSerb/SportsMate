@@ -1,13 +1,11 @@
-from flask import Blueprint, request, jsonify
 from datetime import datetime, timezone
-from database import db, User, Event, EventParticipant, Feedback, TrustScore
 
-feedback_bp = Blueprint("feedback", __name__)
+from flask import jsonify
+
+from database import db, Event, EventParticipant, Feedback, TrustScore, User
 
 
-@feedback_bp.route("/feedback", methods=["POST"])
-def create_feedback():
-    data = request.get_json(silent=True)
+def create_feedback(data):
     if not data:
         return jsonify({"success": False, "error": "request body must be JSON"}), 400
     required = ["reviewer_id", "reviewee_id", "event_id", "score"]
@@ -45,24 +43,23 @@ def create_feedback():
     db.session.commit()
     return jsonify({"success": True, "data": fb.to_dict()}), 201
 
-@feedback_bp.route("/feedback/<int:user_id>", methods=["GET"])
+
 def get_feedback(user_id):
     if not db.session.get(User, user_id):
         return jsonify({"success": False, "error": "user not found"}), 404
     feedbacks = Feedback.query.filter_by(reviewee_id=user_id).all()
     return jsonify({"success": True, "data": [f.to_dict() for f in feedbacks]}), 200
 
-@feedback_bp.route("/feedback/by-reviewer/<int:reviewer_id>", methods=["GET"])
-def get_feedback_by_reviewer(reviewer_id):
+
+def get_feedback_by_reviewer(reviewer_id, event_id=None):
     if not db.session.get(User, reviewer_id):
         return jsonify({"success": False, "error": "user not found"}), 404
     q = Feedback.query.filter_by(reviewer_id=reviewer_id)
-    event_id = request.args.get("event_id", type=int)
     if event_id is not None:
         q = q.filter_by(event_id=event_id)
     return jsonify({"success": True, "data": [f.to_dict() for f in q.all()]}), 200
 
-@feedback_bp.route("/trust-scores/<int:user_id>", methods=["GET"])
+
 def get_trust_score(user_id):
     if not db.session.get(User, user_id):
         return jsonify({"success": False, "error": "user not found"}), 404
@@ -71,11 +68,10 @@ def get_trust_score(user_id):
         return jsonify({"success": True, "data": {"user_id": user_id, "score": 5.0, "updated_at": None}}), 200
     return jsonify({"success": True, "data": ts.to_dict()}), 200
 
-@feedback_bp.route("/trust-scores/<int:user_id>", methods=["PUT"])
-def update_trust_score(user_id):
+
+def update_trust_score(user_id, data):
     if not db.session.get(User, user_id):
         return jsonify({"success": False, "error": "user not found"}), 404
-    data = request.get_json(silent=True)
     if not data or "score" not in data:
         return jsonify({"success": False, "error": "score is required"}), 400
     score = data["score"]

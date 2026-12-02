@@ -1,12 +1,9 @@
-from flask import Blueprint, request, jsonify
-from database import db, Event, User, Message
+from flask import jsonify
 
-messages_bp = Blueprint("messages", __name__)
+from database import db, Event, Message, User
 
 
-@messages_bp.route("/messages", methods=["POST"])
-def create_message():
-    data = request.get_json(silent=True)
+def create_message(data):
     if not data:
         return jsonify({"success": False, "error": "request body must be JSON"}), 400
     event_id = data.get("event_id")
@@ -23,15 +20,12 @@ def create_message():
     db.session.commit()
     return jsonify({"success": True, "data": message.to_dict()}), 201
 
-@messages_bp.route("/messages", methods=["GET"])
-def list_messages():
-    channel = request.args.get("channel", type=int)
+
+def list_messages(channel, after=None, limit=200):
     if not channel:
         return jsonify({"success": False, "error": "channel (event_id) query param is required"}), 400
     if not db.session.get(Event, channel):
         return jsonify({"success": False, "error": "event not found"}), 404
-    after = request.args.get("after", type=int)
-    limit = request.args.get("limit", default=200, type=int)
     query = Message.query.filter_by(event_id=channel)
     if after is not None:
         query = query.filter(Message.id > after)

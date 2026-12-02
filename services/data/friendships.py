@@ -1,13 +1,10 @@
-from flask import Blueprint, request, jsonify
+from flask import jsonify
 from sqlalchemy import and_, or_
-from database import db, User, Friendship
 
-friendships_bp = Blueprint("friendships", __name__)
+from database import db, Friendship, User
 
 
-@friendships_bp.route("/friendships", methods=["POST"])
-def create_friendship():
-    data = request.get_json(silent=True)
+def create_friendship(data):
     if not data:
         return jsonify({"success": False, "error": "request body must be JSON"}), 400
     requester_id = data.get("requester_id")
@@ -37,7 +34,7 @@ def create_friendship():
     db.session.commit()
     return jsonify({"success": True, "data": friendship.to_dict()}), 201
 
-@friendships_bp.route("/friendships/<int:user_id>", methods=["GET"])
+
 def get_friendships(user_id):
     if not db.session.get(User, user_id):
         return jsonify({"success": False, "error": "user not found"}), 404
@@ -46,7 +43,7 @@ def get_friendships(user_id):
     ).all()
     return jsonify({"success": True, "data": [f.to_dict() for f in friendships]}), 200
 
-@friendships_bp.route("/friendships/<int:friendship_id>", methods=["DELETE"])
+
 def delete_friendship(friendship_id):
     friendship = db.session.get(Friendship, friendship_id)
     if not friendship:
@@ -56,12 +53,11 @@ def delete_friendship(friendship_id):
     return jsonify({"success": True, "data": {"id": friendship_id}}), 200
 
 
-@friendships_bp.route("/friendships/<int:friendship_id>", methods=["PATCH"])
-def update_friendship(friendship_id):
+def update_friendship(friendship_id, data):
     friendship = db.session.get(Friendship, friendship_id)
     if not friendship:
         return jsonify({"success": False, "error": "friendship not found"}), 404
-    data = request.get_json(silent=True) or {}
+    data = data or {}
     if "status" in data:
         if data["status"] not in ("pending", "accepted", "declined", "blocked"):
             return jsonify({"success": False, "error": "invalid status"}), 400

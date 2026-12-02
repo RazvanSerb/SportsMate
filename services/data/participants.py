@@ -1,15 +1,12 @@
-from flask import Blueprint, request, jsonify
-from database import db, Event, User, EventParticipant
+from flask import jsonify
 
-participants_bp = Blueprint("participants", __name__)
+from database import db, Event, EventParticipant, User
 
 
-@participants_bp.route("/users/<int:user_id>/events", methods=["GET"])
-def list_user_events(user_id):
+def list_user_events(user_id, role="any", status=None):
     if not db.session.get(User, user_id):
         return jsonify({"success": False, "error": "user not found"}), 404
-    role_filter = request.args.get("role", "any")
-    status_filter = request.args.get("status")
+    role_filter = role or "any"
     result = []
     seen = set()
     if role_filter in ("any", "owner"):
@@ -19,8 +16,8 @@ def list_user_events(user_id):
             result.append({**ev.to_dict(), "membership": "owner"})
     if role_filter in ("any", "participant"):
         q = EventParticipant.query.filter_by(user_id=user_id)
-        if status_filter:
-            q = q.filter_by(status=status_filter)
+        if status:
+            q = q.filter_by(status=status)
         for p in q.all():
             if p.event_id in seen:
                 continue
@@ -30,12 +27,11 @@ def list_user_events(user_id):
                 result.append({**ev.to_dict(), "membership": p.status})
     return jsonify({"success": True, "data": result}), 200
 
-@participants_bp.route("/events/<int:event_id>/participants", methods=["POST"])
-def add_participant(event_id):
+
+def add_participant(event_id, data):
     event = db.session.get(Event, event_id)
     if not event:
         return jsonify({"success": False, "error": "event not found"}), 404
-    data = request.get_json(silent=True)
     if not data or "user_id" not in data:
         return jsonify({"success": False, "error": "user_id is required"}), 400
     user_id = data["user_id"]
@@ -67,7 +63,7 @@ def add_participant(event_id):
     db.session.commit()
     return jsonify({"success": True, "data": participant.to_dict()}), 201
 
-@participants_bp.route("/events/<int:event_id>/participants", methods=["GET"])
+
 def list_participants(event_id):
     event = db.session.get(Event, event_id)
     if not event:
@@ -75,12 +71,12 @@ def list_participants(event_id):
     participants = EventParticipant.query.filter_by(event_id=event_id).all()
     return jsonify({"success": True, "data": [p.to_dict() for p in participants]}), 200
 
-@participants_bp.route("/events/<int:event_id>/participants/<int:user_id>", methods=["PATCH"])
-def update_participant(event_id, user_id):
+
+def update_participant(event_id, user_id, data):
     participant = db.session.get(EventParticipant, (event_id, user_id))
     if not participant:
         return jsonify({"success": False, "error": "participant not found"}), 404
-    data = request.get_json(silent=True) or {}
+    data = data or {}
     if "status" in data:
         new_status = data["status"]
         if new_status not in ("pending", "confirmed", "rejected", "attended", "no_show"):
@@ -99,7 +95,7 @@ def update_participant(event_id, user_id):
     db.session.commit()
     return jsonify({"success": True, "data": participant.to_dict()}), 200
 
-@participants_bp.route("/events/<int:event_id>/participants/<int:user_id>", methods=["DELETE"])
+
 def remove_participant(event_id, user_id):
     participant = db.session.get(EventParticipant, (event_id, user_id))
     if not participant:

@@ -13,7 +13,7 @@ from auth_service import auth_bp
 from event_service import events_bp
 from social_service import social_bp
 from trust_service import trust_bp
-from blueprints.users import users_bp
+from data.users import users_bp
 
 def create_app():
     app = Flask(__name__)

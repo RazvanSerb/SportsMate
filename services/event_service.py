@@ -3,36 +3,45 @@ import jwt
 from datetime import datetime, timezone
 from flask import Blueprint, current_app, jsonify, request as flask_request
 
-from io_service import IoError, io_delete as _io_delete, io_get as _io_get, io_patch as _io_patch, io_post as _io_post, io_put as _io_put
+from data import events as event_records, feedback, friendships, participants, users
+from social_service import touch_channel
+from trust_service import recalculate_event
 
 events_bp = Blueprint("event_api", __name__)
 
 
-def _jwt_secret():
+def jwt_secret():
     return current_app.config["JWT_SECRET"]
 
 
-def _trust_threshold():
+def trust_threshold():
     return current_app.config["TRUST_THRESHOLD"]
 
 
-def _trust_default_score():
+def trust_default_score():
     return current_app.config["TRUST_DEFAULT_SCORE"]
 
 
-def _hash_code(code):
+def hash_code(code):
     if code is None:
         return None
     return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
-def _current_user():
+
+def read(result):
+    response, status = result
+    payload = response.get_json(silent=True)
+    return status, payload if payload is not None else {}
+
+
+def current_user():
     auth_header = flask_request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:]
         try:
             claims = jwt.decode(
                 token,
-                _jwt_secret(),
+                jwt_secret(),
                 algorithms=["HS256"],
                 issuer="sportsmate-auth",
             )
@@ -49,22 +58,18 @@ def _current_user():
             return None, ("invalid X-User-Id header", 400)
     return None, ("authentication required", 401)
 
-def _trust_score(user_id):
+def trust_score(user_id):
     try:
-        resp = _io_get(f"/trust-scores/{user_id}")
-        if resp.status_code == 200:
-            payload = resp.json()
-            return float(payload.get("data", {}).get("score", _trust_default_score()))
-    except (IoError, ValueError) as e:
+        status, payload = read(feedback.get_trust_score(user_id))
+        if status == 200:
+            return float(payload.get("data", {}).get("score", trust_default_score()))
+    except ValueError as e:
         current_app.logger.warning(f"trust score unavailable, using default score: {e}")
-    return _trust_default_score()
+    return trust_default_score()
 
-def _user_has_overlap(user_id, new_event):
-    try:
-        resp = _io_get(f"/users/{user_id}/events")
-    except IoError:
-        return False
-    if resp.status_code != 200:
+def user_has_overlap(user_id, new_event):
+    status, body = read(participants.list_user_events(user_id))
+    if status != 200:
         return False
     try:
         new_start = datetime.fromisoformat(new_event["start_time"])
@@ -72,7 +77,7 @@ def _user_has_overlap(user_id, new_event):
     except (KeyError, ValueError):
         return False
     new_id = new_event.get("id")
-    for ev in resp.json().get("data", []):
+    for ev in body.get("data", []):
         if new_id is not None and ev["id"] == new_id:
             continue
         if ev.get("status") == "completed":
@@ -88,67 +93,51 @@ def _user_has_overlap(user_id, new_event):
             return True
     return False
 
-def _viewer_friend_ids(viewer_id):
+def viewer_friend_ids(viewer_id):
     if viewer_id is None:
         return set()
-    try:
-        resp = _io_get(f"/friendships/{viewer_id}")
-    except IoError:
-        return set()
-    if resp.status_code != 200:
+    status, body = read(friendships.get_friendships(viewer_id))
+    if status != 200:
         return set()
     friends = set()
-    for f in resp.json().get("data", []):
+    for f in body.get("data", []):
         if f.get("status") != "accepted":
             continue
         other = f["addressee_id"] if f["requester_id"] == viewer_id else f["requester_id"]
         friends.add(other)
     return friends
 
-def _enrich_event(event, viewer_id=None):
-    try:
-        resp = _io_get(f"/events/{event['id']}/participants")
-        participants = resp.json().get("data", []) if resp.status_code == 200 else []
-    except IoError:
-        participants = []
-    friend_ids = _viewer_friend_ids(viewer_id)
-    for p in participants:
+def enrich_event(event, viewer_id=None):
+    status, body = read(participants.list_participants(event["id"]))
+    rows = body.get("data", []) if status == 200 else []
+    friend_ids = viewer_friend_ids(viewer_id)
+    for p in rows:
         p["is_friend"] = p["user_id"] in friend_ids
         p["is_self"] = viewer_id is not None and p["user_id"] == viewer_id
-    event["participants"] = participants
+    event["participants"] = rows
     return event
 
-def _join_flow(event_id, user_id):
-    ev_resp = _io_get(f"/events/{event_id}")
-    if ev_resp.status_code == 404:
+def join_flow(event_id, user_id):
+    status, body = read(event_records.get_event(event_id))
+    if status == 404:
         return jsonify({"success": False, "error": "event not found"}), 404
-    if ev_resp.status_code != 200:
+    if status != 200:
         return jsonify({"success": False, "error": "failed to load event"}), 502
-    event = ev_resp.json()["data"]
+    event = body["data"]
     if event.get("status") != "open":
         return jsonify({"success": False, "error": "event is not open for joining"}), 409
     if event["owner_id"] == user_id:
         return jsonify({"success": False, "error": "owner cannot join their own event"}), 409
-    if _user_has_overlap(user_id, event):
+    if user_has_overlap(user_id, event):
         return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
-    score = _trust_score(user_id)
-    desired_status = "confirmed" if score >= _trust_threshold() else "pending"
-    resp = _io_post(
-        f"/events/{event_id}/participants",
-        json={"user_id": user_id, "status": desired_status},
-    )
-    if resp.status_code == 409 and desired_status == "confirmed":
-        resp = _io_post(
-            f"/events/{event_id}/participants",
-            json={"user_id": user_id, "status": "pending"},
-        )
+    score = trust_score(user_id)
+    desired_status = "confirmed" if score >= trust_threshold() else "pending"
+    status, body = read(participants.add_participant(event_id, {"user_id": user_id, "status": desired_status}))
+    if status == 409 and desired_status == "confirmed":
+        status, body = read(participants.add_participant(event_id, {"user_id": user_id, "status": "pending"}))
         desired_status = "pending"
-    if resp.status_code not in (200, 201):
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        return jsonify({"success": False, "error": body.get("error", "failed to join event")}), resp.status_code
+    if status not in (200, 201):
+        return jsonify({"success": False, "error": body.get("error", "failed to join event")}), status
     current_app.logger.info(f"user {user_id} joined event {event_id} as {desired_status}")
     return jsonify({
         "success": True,
@@ -162,7 +151,7 @@ def _join_flow(event_id, user_id):
 
 @events_bp.route("/events", methods=["POST"])
 def create_event():
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     data = flask_request.get_json(silent=True)
@@ -185,7 +174,7 @@ def create_event():
     private_code = data.get("private_code")
     if visibility == "private" and not private_code:
         return jsonify({"success": False, "error": "private events require private_code"}), 400
-    if _user_has_overlap(user_id, {"start_time": data["start_time"], "end_time": data["end_time"]}):
+    if user_has_overlap(user_id, {"start_time": data["start_time"], "end_time": data["end_time"]}):
         return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
     payload = {
         "owner_id": user_id,
@@ -198,33 +187,20 @@ def create_event():
         "private_code": private_code if visibility == "private" else None,
         "status": "open",
     }
-    try:
-        resp = _io_post("/events", json=payload)
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    try:
-        body = resp.json() if resp.content else {}
-    except ValueError:
-        body = {}
-    if resp.status_code != 201:
-        return jsonify({"success": False, "error": body.get("error", "failed to create event")}), resp.status_code
+    status, body = read(event_records.create_event(payload))
+    if status != 201:
+        return jsonify({"success": False, "error": body.get("error", "failed to create event")}), status
     new_event_id = body["data"]["id"]
     current_app.logger.info(f"event created by user {user_id}: {new_event_id}")
-    try:
-        part_resp = _io_post(
-            f"/events/{new_event_id}/participants",
-            json={"user_id": user_id, "status": "confirmed", "role": "organizer"},
+    part_status, part_body = read(participants.add_participant(
+        new_event_id,
+        {"user_id": user_id, "status": "confirmed", "role": "organizer"},
+    ))
+    if part_status not in (200, 201):
+        current_app.logger.warning(
+            f"failed to auto-add organizer {user_id} to event {new_event_id}: {part_status}"
         )
-        if part_resp.status_code not in (200, 201):
-            current_app.logger.warning(
-                f"failed to auto-add organizer {user_id} to event {new_event_id}: "
-                f"{part_resp.status_code}"
-            )
-    except IoError as e:
-        current_app.logger.warning(f"could not auto-add organizer as participant: {e}")
     try:
-        from social_service import touch_channel
         touch_channel(new_event_id)
     except Exception as e:
         current_app.logger.warning(f"channel touch failed: {e}")
@@ -240,24 +216,23 @@ def list_events():
     status_arg = flask_request.args.get("status")
     params["status"] = status_arg or "open"
     if flask_request.args.get("mine") == "true":
-        user_id, err = _current_user()
+        user_id, err = current_user()
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
-        try:
-            resp = _io_get(f"/users/{user_id}/events")
-        except IoError as e:
-            current_app.logger.error(f"io-service unreachable: {e}")
-            return jsonify({"success": False, "error": "io-service unreachable"}), 503
-        body = resp.json() if resp.content else {"data": []}
-        return jsonify({"success": True, "data": body.get("data", [])}), resp.status_code
-    try:
-        resp = _io_get("/events", params=params)
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {"data": []}
+        status, body = read(participants.list_user_events(user_id))
+        return jsonify({"success": True, "data": body.get("data", [])}), status
+    status, body = read(event_records.list_events(
+        sport=params.get("sport"),
+        location=params.get("location"),
+        visibility=params.get("visibility"),
+        status=params.get("status"),
+        from_time=params.get("from"),
+        to_time=params.get("to"),
+    ))
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to load events")}), status
     now_dt = datetime.now(timezone.utc)
-    events = []
+    found = []
     for ev in body.get("data", []):
         try:
             ev_end = datetime.fromisoformat(ev["end_time"])
@@ -267,39 +242,31 @@ def list_events():
                 continue
         except (ValueError, TypeError, KeyError):
             pass
-        events.append({k: v for k, v in ev.items() if k != "private_code"})
-    return jsonify({"success": True, "data": events}), 200
+        found.append({k: v for k, v in ev.items() if k != "private_code"})
+    return jsonify({"success": True, "data": found}), 200
 
 @events_bp.route("/events/<int:event_id>", methods=["GET"])
 def get_event(event_id):
-    viewer_id, _ = _current_user()
-    try:
-        resp = _io_get(f"/events/{event_id}")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    if resp.status_code == 404:
+    viewer_id, err = current_user()
+    status, body = read(event_records.get_event(event_id))
+    if status == 404:
         return jsonify({"success": False, "error": "event not found"}), 404
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": "failed to load event"}), resp.status_code
-    event = resp.json()["data"]
+    if status != 200:
+        return jsonify({"success": False, "error": "failed to load event"}), status
+    event = body["data"]
     if viewer_id != event.get("owner_id"):
         event.pop("private_code", None)
-    _enrich_event(event, viewer_id=viewer_id)
+    enrich_event(event, viewer_id=viewer_id)
     return jsonify({"success": True, "data": event}), 200
 
 @events_bp.route("/events/<int:event_id>/join", methods=["POST"])
 def join_event(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    try:
-        return _join_flow(event_id, user_id)
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
+    return join_flow(event_id, user_id)
 
-def _join_private_flow(event, user_id):
+def join_private_flow(event, user_id):
     event_id = event["id"]
     if event.get("visibility") != "private":
         return jsonify({"success": False, "error": "event is not private"}), 400
@@ -307,26 +274,16 @@ def _join_private_flow(event, user_id):
         return jsonify({"success": False, "error": "event is not open for joining"}), 409
     if event["owner_id"] == user_id:
         return jsonify({"success": False, "error": "owner cannot join their own event"}), 409
-    if _user_has_overlap(user_id, event):
+    if user_has_overlap(user_id, event):
         return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
-    resp = _io_post(
-        f"/events/{event_id}/participants",
-        json={"user_id": user_id, "status": "confirmed"},
-    )
-    if resp.status_code == 409:
-        resp = _io_post(
-            f"/events/{event_id}/participants",
-            json={"user_id": user_id, "status": "pending"},
-        )
+    status, body = read(participants.add_participant(event_id, {"user_id": user_id, "status": "confirmed"}))
+    if status == 409:
+        status, body = read(participants.add_participant(event_id, {"user_id": user_id, "status": "pending"}))
         final_status = "pending"
     else:
         final_status = "confirmed"
-    if resp.status_code not in (200, 201):
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        return jsonify({"success": False, "error": body.get("error", "failed to join event")}), resp.status_code
+    if status not in (200, 201):
+        return jsonify({"success": False, "error": body.get("error", "failed to join event")}), status
     current_app.logger.info(f"user {user_id} joined private event {event_id} as {final_status}")
     return jsonify({
         "success": True,
@@ -335,117 +292,80 @@ def _join_private_flow(event, user_id):
 
 @events_bp.route("/events/join-private", methods=["POST"])
 def join_private_by_code():
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     data = flask_request.get_json(silent=True) or {}
     code = data.get("private_code")
     if not code:
         return jsonify({"success": False, "error": "private_code is required"}), 400
-    try:
-        ev_resp = _io_get(f"/events/by-code/{code}")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    if ev_resp.status_code == 404:
+    status, body = read(event_records.get_event_by_code(code))
+    if status == 404:
         return jsonify({"success": False, "error": "invalid private code"}), 403
-    if ev_resp.status_code != 200:
+    if status != 200:
         return jsonify({"success": False, "error": "failed to load event"}), 502
-    event = ev_resp.json()["data"]
-    try:
-        return _join_private_flow(event, user_id)
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
+    return join_private_flow(body["data"], user_id)
 
 @events_bp.route("/events/<int:event_id>/join-private", methods=["POST"])
 def join_private_event(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     data = flask_request.get_json(silent=True) or {}
     code = data.get("private_code")
     if not code:
         return jsonify({"success": False, "error": "private_code is required"}), 400
-    try:
-        ev_resp = _io_get(f"/events/{event_id}")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    if ev_resp.status_code == 404:
+    status, body = read(event_records.get_event(event_id))
+    if status == 404:
         return jsonify({"success": False, "error": "event not found"}), 404
-    if ev_resp.status_code != 200:
+    if status != 200:
         return jsonify({"success": False, "error": "failed to load event"}), 502
-    event = ev_resp.json()["data"]
+    event = body["data"]
     if event.get("private_code") != code:
         return jsonify({"success": False, "error": "invalid private code"}), 403
-    try:
-        return _join_private_flow(event, user_id)
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
+    return join_private_flow(event, user_id)
 
 @events_bp.route("/events/<int:event_id>/approve/<int:target_uid>", methods=["POST"])
 def approve_participant(event_id, target_uid):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    try:
-        ev_resp = _io_get(f"/events/{event_id}")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    if ev_resp.status_code == 404:
+    status, body = read(event_records.get_event(event_id))
+    if status == 404:
         return jsonify({"success": False, "error": "event not found"}), 404
-    if ev_resp.status_code != 200:
+    if status != 200:
         return jsonify({"success": False, "error": "failed to load event"}), 502
-    event = ev_resp.json()["data"]
+    event = body["data"]
     if event["owner_id"] != user_id:
         return jsonify({"success": False, "error": "only the organizer can approve participants"}), 403
-    try:
-        resp = _io_patch(
-            f"/events/{event_id}/participants/{target_uid}",
-            json={"status": "confirmed"},
-        )
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to approve participant")}), resp.status_code
+    status, body = read(participants.update_participant(event_id, target_uid, {"status": "confirmed"}))
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to approve participant")}), status
     current_app.logger.info(f"organizer {user_id} approved user {target_uid} on event {event_id}")
     return jsonify({"success": True, "data": body["data"]}), 200
 
 @events_bp.route("/events/<int:event_id>/leave", methods=["DELETE"])
 def leave_event(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    try:
-        resp = _io_delete(f"/events/{event_id}/participants/{user_id}")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code == 404:
+    status, body = read(participants.remove_participant(event_id, user_id))
+    if status == 404:
         return jsonify({"success": False, "error": "participant not found"}), 404
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to leave event")}), resp.status_code
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to leave event")}), status
     current_app.logger.info(f"user {user_id} left event {event_id}")
     return jsonify({"success": True, "data": body["data"]}), 200
 
-def _load_event(event_id):
-    try:
-        ev_resp = _io_get(f"/events/{event_id}")
-    except IoError as e:
-        return None, ("io-service unreachable", 503), str(e)
-    if ev_resp.status_code == 404:
-        return None, ("event not found", 404), None
-    if ev_resp.status_code != 200:
-        return None, ("failed to load event", 502), None
-    return ev_resp.json()["data"], None, None
+def load_event(event_id):
+    status, body = read(event_records.get_event(event_id))
+    if status == 404:
+        return None, ("event not found", 404)
+    if status != 200:
+        return None, ("failed to load event", 502)
+    return body["data"], None
 
-def _apply_attendance(event_id, attendance_map):
+def apply_attendance(event_id, attendance_map):
     failures = []
     for uid, present in attendance_map.items():
         try:
@@ -454,31 +374,20 @@ def _apply_attendance(event_id, attendance_map):
             failures.append({"user_id": uid, "error": "invalid user id"})
             continue
         new_status = "attended" if present else "no_show"
-        try:
-            r = _io_patch(
-                f"/events/{event_id}/participants/{uid_int}",
-                json={"status": new_status},
-            )
-        except IoError as e:
-            failures.append({"user_id": uid_int, "error": str(e)})
-            continue
-        if r.status_code != 200:
-            try:
-                body = r.json()
-            except ValueError:
-                body = {}
+        status, body = read(participants.update_participant(event_id, uid_int, {"status": new_status}))
+        if status != 200:
             failures.append({
                 "user_id": uid_int,
-                "error": body.get("error", f"http {r.status_code}"),
+                "error": body.get("error", f"http {status}"),
             })
     return failures
 
 @events_bp.route("/events/<int:event_id>/attendance", methods=["POST"])
 def mark_attendance(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    event, load_err, _ = _load_event(event_id)
+    event, load_err = load_event(event_id)
     if load_err:
         return jsonify({"success": False, "error": load_err[0]}), load_err[1]
     if event["owner_id"] != user_id:
@@ -490,11 +399,7 @@ def mark_attendance(event_id):
     for v in attendance.values():
         if not isinstance(v, bool):
             return jsonify({"success": False, "error": "attendance values must be boolean"}), 400
-    try:
-        failures = _apply_attendance(event_id, attendance)
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
+    failures = apply_attendance(event_id, attendance)
     current_app.logger.info(
         f"organizer {user_id} marked attendance for event {event_id}: "
         f"{len(attendance) - len(failures)}/{len(attendance)} ok"
@@ -507,10 +412,10 @@ def mark_attendance(event_id):
 
 @events_bp.route("/events/<int:event_id>/kick/<int:target_uid>", methods=["DELETE"])
 def kick_participant(event_id, target_uid):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    event, load_err, _ = _load_event(event_id)
+    event, load_err = load_event(event_id)
     if load_err:
         return jsonify({"success": False, "error": load_err[0]}), load_err[1]
     if event["owner_id"] != user_id:
@@ -523,191 +428,144 @@ def kick_participant(event_id, target_uid):
         start = None
     if start is not None and datetime.now(start.tzinfo or timezone.utc) >= start:
         return jsonify({"success": False, "error": "cannot kick after the event has started"}), 409
-    try:
-        resp = _io_delete(f"/events/{event_id}/participants/{target_uid}")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code == 404:
+    status, body = read(participants.remove_participant(event_id, target_uid))
+    if status == 404:
         return jsonify({"success": False, "error": "participant not found"}), 404
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to kick participant")}), resp.status_code
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to kick participant")}), status
     current_app.logger.info(f"organizer {user_id} kicked user {target_uid} from event {event_id}")
     return jsonify({"success": True, "data": body["data"]}), 200
 
 @events_bp.route("/events/<int:event_id>/invite/<int:friend_uid>", methods=["POST"])
 def invite_friend(event_id, friend_uid):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     if friend_uid == user_id:
         return jsonify({"success": False, "error": "cannot invite yourself"}), 400
-    event, load_err, _ = _load_event(event_id)
+    event, load_err = load_event(event_id)
     if load_err:
         return jsonify({"success": False, "error": load_err[0]}), load_err[1]
     if event["owner_id"] != user_id:
         return jsonify({"success": False, "error": "only the organizer can invite"}), 403
     if event.get("status") != "open":
         return jsonify({"success": False, "error": "event is not open"}), 409
-    friends = _viewer_friend_ids(user_id)
+    friends = viewer_friend_ids(user_id)
     if friend_uid not in friends:
         return jsonify({"success": False, "error": "user is not an accepted friend"}), 403
-    try:
-        resp = _io_post(
-            f"/events/{event_id}/participants",
-            json={"user_id": friend_uid, "status": "pending", "role": "invited"},
-        )
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code == 409:
+    status, body = read(participants.add_participant(
+        event_id,
+        {"user_id": friend_uid, "status": "pending", "role": "invited"},
+    ))
+    if status == 409:
         return jsonify({"success": False, "error": body.get("error", "user is already involved with this event")}), 409
-    if resp.status_code != 201:
-        return jsonify({"success": False, "error": body.get("error", "failed to invite friend")}), resp.status_code
+    if status != 201:
+        return jsonify({"success": False, "error": body.get("error", "failed to invite friend")}), status
     current_app.logger.info(f"organizer {user_id} invited friend {friend_uid} to event {event_id}")
     return jsonify({"success": True, "data": body["data"]}), 201
 
 @events_bp.route("/events/<int:event_id>/accept-invite", methods=["POST"])
 def accept_invite(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    event, load_err, _ = _load_event(event_id)
+    event, load_err = load_event(event_id)
     if load_err:
         return jsonify({"success": False, "error": load_err[0]}), load_err[1]
     if event.get("status") != "open":
         return jsonify({"success": False, "error": "event is not open"}), 409
-    try:
-        p_resp = _io_get(f"/events/{event_id}/participants")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    if p_resp.status_code != 200:
+    part_status, part_body = read(participants.list_participants(event_id))
+    if part_status != 200:
         return jsonify({"success": False, "error": "failed to load participants"}), 502
     match = next(
-        (p for p in p_resp.json().get("data", [])
+        (p for p in part_body.get("data", [])
          if p["user_id"] == user_id and p.get("role") == "invited" and p.get("status") == "pending"),
         None,
     )
     if not match:
         return jsonify({"success": False, "error": "no pending invitation for this event"}), 404
-    if _user_has_overlap(user_id, event):
+    if user_has_overlap(user_id, event):
         return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
-    try:
-        resp = _io_patch(
-            f"/events/{event_id}/participants/{user_id}",
-            json={"status": "confirmed", "role": "player"},
-        )
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to accept invitation")}), resp.status_code
+    status, body = read(participants.update_participant(
+        event_id,
+        user_id,
+        {"status": "confirmed", "role": "player"},
+    ))
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to accept invitation")}), status
     current_app.logger.info(f"user {user_id} accepted invitation to event {event_id}")
     return jsonify({"success": True, "data": body["data"]}), 200
 
 @events_bp.route("/events/<int:event_id>/decline-invite", methods=["POST"])
 def decline_invite(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    try:
-        p_resp = _io_get(f"/events/{event_id}/participants")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    if p_resp.status_code == 404:
+    part_status, part_body = read(participants.list_participants(event_id))
+    if part_status == 404:
         return jsonify({"success": False, "error": "event not found"}), 404
-    if p_resp.status_code != 200:
+    if part_status != 200:
         return jsonify({"success": False, "error": "failed to load participants"}), 502
     match = next(
-        (p for p in p_resp.json().get("data", [])
+        (p for p in part_body.get("data", [])
          if p["user_id"] == user_id and p.get("role") == "invited" and p.get("status") == "pending"),
         None,
     )
     if not match:
         return jsonify({"success": False, "error": "no pending invitation for this event"}), 404
-    try:
-        resp = _io_delete(f"/events/{event_id}/participants/{user_id}")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to decline invitation")}), resp.status_code
+    status, body = read(participants.remove_participant(event_id, user_id))
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to decline invitation")}), status
     current_app.logger.info(f"user {user_id} declined invitation to event {event_id}")
     return jsonify({"success": True, "data": body["data"]}), 200
 
 @events_bp.route("/events/<int:event_id>/start", methods=["POST"])
 def start_event(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    event, load_err, _ = _load_event(event_id)
+    event, load_err = load_event(event_id)
     if load_err:
         return jsonify({"success": False, "error": load_err[0]}), load_err[1]
     if event["owner_id"] != user_id:
         return jsonify({"success": False, "error": "only the organizer can start the event"}), 403
     if event.get("status") != "open":
         return jsonify({"success": False, "error": f"event status must be 'open' to start (currently: {event.get('status')})"}), 409
-    try:
-        resp = _io_put(f"/events/{event_id}", json={"status": "in_progress"})
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to start event")}), resp.status_code
+    status, body = read(event_records.update_event(event_id, {"status": "in_progress"}))
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to start event")}), status
     current_app.logger.info(f"event {event_id} started by user {user_id}")
     return jsonify({"success": True, "data": body["data"]}), 200
 
 @events_bp.route("/events/<int:event_id>/reject/<int:target_uid>", methods=["POST"])
 def reject_participant(event_id, target_uid):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    event, load_err, _ = _load_event(event_id)
+    event, load_err = load_event(event_id)
     if load_err:
         return jsonify({"success": False, "error": load_err[0]}), load_err[1]
     if event["owner_id"] != user_id:
         return jsonify({"success": False, "error": "only the organizer can reject participants"}), 403
-    try:
-        resp = _io_patch(
-            f"/events/{event_id}/participants/{target_uid}",
-            json={"status": "rejected"},
-        )
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to reject participant")}), resp.status_code
+    status, body = read(participants.update_participant(event_id, target_uid, {"status": "rejected"}))
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to reject participant")}), status
     current_app.logger.info(f"organizer {user_id} rejected user {target_uid} on event {event_id}")
     return jsonify({"success": True, "data": body["data"]}), 200
 
 @events_bp.route("/events/recommended", methods=["GET"])
 def recommended_events():
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     now_iso = datetime.now(timezone.utc).isoformat()
-    try:
-        mine_resp = _io_get(f"/users/{user_id}/events")
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    my_events = mine_resp.json().get("data", []) if mine_resp.status_code == 200 else []
+    mine_status, mine_body = read(participants.list_user_events(user_id))
+    my_events = mine_body.get("data", []) if mine_status == 200 else []
     my_event_ids = {e["id"] for e in my_events}
     favourite_sport = None
-    try:
-        user_resp = _io_get(f"/users/{user_id}")
-        if user_resp.status_code == 200:
-            favourite_sport = (user_resp.json().get("data") or {}).get("favourite_sport")
-    except IoError as e:
-        current_app.logger.warning(f"io-service unreachable when loading user: {e}")
+    user_status, user_body = read(users.get_user(user_id))
+    if user_status == 200:
+        favourite_sport = (user_body.get("data") or {}).get("favourite_sport")
     if not favourite_sport:
         sport_counts = {}
         for e in my_events:
@@ -716,19 +574,15 @@ def recommended_events():
                     sport_counts[e["sport"]] = sport_counts.get(e["sport"], 0) + 1
         favourite_sport = max(sport_counts, key=sport_counts.get) if sport_counts else None
     fav_lc = favourite_sport.lower() if favourite_sport else None
-    try:
-        resp = _io_get("/events", params={"visibility": "public", "status": "open", "from": now_iso})
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    candidates = resp.json().get("data", []) if resp.status_code == 200 else []
+    status, body = read(event_records.list_events(visibility="public", status="open", from_time=now_iso))
+    candidates = body.get("data", []) if status == 200 else []
     out = []
     for ev in candidates:
         if ev["id"] in my_event_ids:
             continue
         if ev["owner_id"] == user_id:
             continue
-        if _user_has_overlap(user_id, ev):
+        if user_has_overlap(user_id, ev):
             continue
         ev.pop("private_code", None)
         out.append(ev)
@@ -744,10 +598,10 @@ def recommended_events():
 
 @events_bp.route("/events/<int:event_id>/complete", methods=["POST"])
 def complete_event(event_id):
-    user_id, err = _current_user()
+    user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
-    event, load_err, _ = _load_event(event_id)
+    event, load_err = load_event(event_id)
     if load_err:
         return jsonify({"success": False, "error": load_err[0]}), load_err[1]
     if event["owner_id"] != user_id:
@@ -763,27 +617,12 @@ def complete_event(event_id):
         for v in attendance.values():
             if not isinstance(v, bool):
                 return jsonify({"success": False, "error": "attendance values must be boolean"}), 400
-        try:
-            attendance_failures = _apply_attendance(event_id, attendance)
-        except IoError as e:
-            current_app.logger.error(f"io-service unreachable: {e}")
-            return jsonify({"success": False, "error": "io-service unreachable"}), 503
+        attendance_failures = apply_attendance(event_id, attendance)
+    status, body = read(event_records.update_event(event_id, {"status": "completed"}))
+    if status != 200:
+        return jsonify({"success": False, "error": body.get("error", "failed to complete event")}), status
     try:
-        resp = _io_put(f"/events/{event_id}", json={"status": "completed"})
-    except IoError as e:
-        current_app.logger.error(f"io-service unreachable: {e}")
-        return jsonify({"success": False, "error": "io-service unreachable"}), 503
-    body = resp.json() if resp.content else {}
-    if resp.status_code != 200:
-        return jsonify({"success": False, "error": body.get("error", "failed to complete event")}), resp.status_code
-    try:
-        from trust_service import recalculate_event
-        with current_app.test_request_context(
-            "/trust-scores/recalculate",
-            method="POST",
-            json={"event_id": event_id},
-        ):
-            recalculate_event()
+        recalculate_event(event_id)
     except Exception as e:
         current_app.logger.warning(f"trust recalculate failed: {e}")
     current_app.logger.info(f"event {event_id} marked completed by user {user_id}")

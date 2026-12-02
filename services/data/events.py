@@ -1,14 +1,12 @@
-from flask import Blueprint, request, jsonify
 from datetime import datetime
+
+from flask import jsonify
 from sqlalchemy import func
-from database import db, Event, User, EventParticipant
 
-events_bp = Blueprint("events", __name__)
+from database import db, Event, EventParticipant, User
 
 
-@events_bp.route("/events", methods=["POST"])
-def create_event():
-    data = request.get_json(silent=True)
+def create_event(data):
     if not data:
         return jsonify({"success": False, "error": "request body must be JSON"}), 400
     required = ["owner_id", "sport", "location", "start_time", "end_time", "max_players"]
@@ -41,16 +39,9 @@ def create_event():
     db.session.commit()
     return jsonify({"success": True, "data": event.to_dict()}), 201
 
-@events_bp.route("/events", methods=["GET"])
-def list_events():
+
+def list_events(sport=None, location=None, visibility=None, status=None, owner_id=None, from_time=None, to_time=None):
     query = Event.query
-    sport = request.args.get("sport")
-    location = request.args.get("location")
-    visibility = request.args.get("visibility")
-    status = request.args.get("status")
-    owner_id = request.args.get("owner_id", type=int)
-    from_arg = request.args.get("from")
-    to_arg = request.args.get("to")
     if sport:
         query = query.filter(Event.sport == sport)
     if location:
@@ -61,14 +52,14 @@ def list_events():
         query = query.filter(Event.status == status)
     if owner_id is not None:
         query = query.filter(Event.owner_id == owner_id)
-    if from_arg:
+    if from_time:
         try:
-            query = query.filter(Event.start_time >= datetime.fromisoformat(from_arg))
+            query = query.filter(Event.start_time >= datetime.fromisoformat(from_time))
         except (ValueError, TypeError):
             return jsonify({"success": False, "error": "invalid 'from' datetime"}), 400
-    if to_arg:
+    if to_time:
         try:
-            query = query.filter(Event.start_time <= datetime.fromisoformat(to_arg))
+            query = query.filter(Event.start_time <= datetime.fromisoformat(to_time))
         except (ValueError, TypeError):
             return jsonify({"success": False, "error": "invalid 'to' datetime"}), 400
     events = query.order_by(Event.start_time.asc()).all()
@@ -90,26 +81,25 @@ def list_events():
         result.append(d)
     return jsonify({"success": True, "data": result}), 200
 
-@events_bp.route("/events/<int:event_id>", methods=["GET"])
+
 def get_event(event_id):
     event = db.session.get(Event, event_id)
     if not event:
         return jsonify({"success": False, "error": "event not found"}), 404
     return jsonify({"success": True, "data": event.to_dict()}), 200
 
-@events_bp.route("/events/by-code/<string:code>", methods=["GET"])
+
 def get_event_by_code(code):
     event = Event.query.filter_by(visibility="private", private_code=code).first()
     if not event:
         return jsonify({"success": False, "error": "event not found"}), 404
     return jsonify({"success": True, "data": event.to_dict()}), 200
 
-@events_bp.route("/events/<int:event_id>", methods=["PUT"])
-def update_event(event_id):
+
+def update_event(event_id, data):
     event = db.session.get(Event, event_id)
     if not event:
         return jsonify({"success": False, "error": "event not found"}), 404
-    data = request.get_json(silent=True)
     if not data:
         return jsonify({"success": False, "error": "request body must be JSON"}), 400
     for field in ["sport", "location", "visibility", "private_code", "status"]:
@@ -132,7 +122,7 @@ def update_event(event_id):
     db.session.commit()
     return jsonify({"success": True, "data": event.to_dict()}), 200
 
-@events_bp.route("/events/<int:event_id>", methods=["DELETE"])
+
 def delete_event(event_id):
     event = db.session.get(Event, event_id)
     if not event:
