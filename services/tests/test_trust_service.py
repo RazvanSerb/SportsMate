@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from database import Event, EventParticipant, User, db
 
 
-def _seed_event(client, statuses):
+def seed_event(client, statuses):
     with client.application.app_context():
         created = {}
         for index in range(1, max(statuses) + 1):
@@ -54,7 +54,7 @@ def test_submit_feedback_score_out_of_range(client, auth_headers):
 
 
 def test_blocked_when_attendance_not_marked(client, auth_headers):
-    event_id = _seed_event(client, {2: "confirmed"})
+    event_id = seed_event(client, {2: "confirmed"})
     resp = client.post(
         "/trust-scores/feedback",
         json={"reviewee_id": 2, "event_id": event_id, "score": 4},
@@ -65,7 +65,7 @@ def test_blocked_when_attendance_not_marked(client, auth_headers):
 
 
 def test_blocked_when_reviewee_did_not_attend(client, auth_headers):
-    event_id = _seed_event(client, {2: "no_show", 3: "attended"})
+    event_id = seed_event(client, {2: "no_show", 3: "attended"})
     resp = client.post(
         "/trust-scores/feedback",
         json={"reviewee_id": 2, "event_id": event_id, "score": 4},
@@ -76,7 +76,7 @@ def test_blocked_when_reviewee_did_not_attend(client, auth_headers):
 
 
 def test_allowed_when_reviewee_attended(client, auth_headers):
-    event_id = _seed_event(client, {1: "attended", 2: "attended"})
+    event_id = seed_event(client, {1: "attended", 2: "attended"})
     resp = client.post(
         "/trust-scores/feedback",
         json={"reviewee_id": 2, "event_id": event_id, "score": 4},

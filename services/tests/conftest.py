@@ -30,7 +30,7 @@ def client(app):
 
 
 @pytest.fixture(autouse=True)
-def _clean_db(app):
+def clean_db(app):
     with app.app_context():
         db.drop_all()
         db.create_all()
@@ -40,7 +40,7 @@ def _clean_db(app):
 @pytest.fixture()
 def make_token():
     """Factory that produces a valid access token for a given uid."""
-    def _make(uid=1, username="tester", email="t@e.st"):
+    def make(uid=1, username="tester", email="t@e.st"):
         payload = {
             "sub": str(uid),
             "uid": uid,
@@ -50,7 +50,7 @@ def make_token():
             "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
         }
         return jwt.encode(payload, "test_jwt_secret", algorithm="HS256")
-    return _make
+    return make
 
 
 @pytest.fixture()
