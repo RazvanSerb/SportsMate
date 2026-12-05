@@ -18,7 +18,7 @@ from join_validators import (
 from circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
 
 
-def create_app():
+def create_app(repository=None):
     app = Flask(__name__)
 
     service_name = os.environ.get("SERVICE_NAME", "event-service")
@@ -52,7 +52,7 @@ def create_app():
     app.logger.handlers = [handler]
     app.logger.setLevel(logging.INFO)
 
-    repo = HttpEventRepository(io_base_url, request_timeout)
+    repo = repository or HttpEventRepository(io_base_url, request_timeout)
     trust_breaker = CircuitBreaker(
         "trust-service",
         failure_threshold=trust_cb_failure_threshold,

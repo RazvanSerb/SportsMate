@@ -9,7 +9,7 @@ from repository import HttpTrustRepository
 from scoring import create_strategy
 
 
-def create_app():
+def create_app(repository=None):
     app = Flask(__name__)
 
     service_name = os.environ.get("SERVICE_NAME", "trust-service")
@@ -44,7 +44,7 @@ def create_app():
     app.logger.handlers = [handler]
     app.logger.setLevel(logging.INFO)
 
-    repo = HttpTrustRepository(io_base_url, request_timeout)
+    repo = repository or HttpTrustRepository(io_base_url, request_timeout)
     scoring_strategy = create_strategy(
         scoring_strategy_name,
         default_score,
