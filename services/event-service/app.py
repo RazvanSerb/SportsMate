@@ -607,7 +607,9 @@ def create_app(repository=None):
             start = datetime.fromisoformat(event["start_time"])
         except (KeyError, ValueError):
             start = None
-        if start is not None and datetime.now(start.tzinfo or timezone.utc) >= start:
+        if start is not None and start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if start is not None and datetime.now(timezone.utc) >= start:
             return jsonify({"success": False, "error": "cannot kick after the event has started"}), 409
         try:
             resp = repo.remove_participant(event_id, target_uid)

@@ -311,3 +311,13 @@ def test_create_event_through_repository(trust):
     event_id = resp.get_json()["data"]["id"]
     assert repo.events[event_id]["status"] == "open"
     assert repo.participants[event_id][ORGANIZER]["role"] == "organizer"
+
+
+def test_kick_with_naive_start_time(trust):
+    repo = InMemoryEventRepository(
+        events=[_event()],
+        participants=[{"event_id": 7, "user_id": PLAYER, "status": "confirmed"}],
+    )
+    resp = _client(repo).delete(f"/events/7/kick/{PLAYER}", headers=_headers(ORGANIZER))
+    assert resp.status_code == 200
+    assert PLAYER not in repo.participants[7]
