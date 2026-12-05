@@ -6,6 +6,16 @@ import requests
 import jwt
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request as flask_request
+from repository import HttpEventRepository
+from states import event_state, participant_state
+from join_validators import (
+    PrivateEventValidator,
+    EventOpenValidator,
+    NotOwnerValidator,
+    NoOverlapValidator,
+    build_join_chain,
+)
+from circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
 
 
 def create_app():
@@ -19,6 +29,8 @@ def create_app():
     trust_threshold = float(os.environ.get("TRUST_THRESHOLD", "3.0"))
     trust_default_score = float(os.environ.get("TRUST_DEFAULT_SCORE", "5.0"))
     request_timeout = int(os.environ.get("HTTP_TIMEOUT", "10"))
+    trust_cb_failure_threshold = int(os.environ.get("TRUST_CB_FAILURE_THRESHOLD", "3"))
+    trust_cb_reset_timeout = float(os.environ.get("TRUST_CB_RESET_TIMEOUT", "30"))
 
     # Configure structured JSON logging
     class JSONFormatter(logging.Formatter):
@@ -39,6 +51,14 @@ def create_app():
     handler.setFormatter(JSONFormatter())
     app.logger.handlers = [handler]
     app.logger.setLevel(logging.INFO)
+
+    repo = HttpEventRepository(io_base_url, request_timeout)
+    trust_breaker = CircuitBreaker(
+        "trust-service",
+        failure_threshold=trust_cb_failure_threshold,
+        reset_timeout=trust_cb_reset_timeout,
+        logger=app.logger,
+    )
 
     def _hash_code(code):
         if code is None:
@@ -69,37 +89,33 @@ def create_app():
                 return None, ("invalid X-User-Id header", 400)
         return None, ("authentication required", 401)
 
-    def _io_get(path, **kwargs):
-        return requests.get(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
-
-    def _io_post(path, **kwargs):
-        return requests.post(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
-
-    def _io_patch(path, **kwargs):
-        return requests.patch(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
-
-    def _io_put(path, **kwargs):
-        return requests.put(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
-
-    def _io_delete(path, **kwargs):
-        return requests.delete(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
+    def _fetch_trust_score(user_id):
+        resp = requests.get(
+            f"{trust_base_url}/trust-scores/{user_id}",
+            timeout=request_timeout,
+        )
+        if resp.status_code >= 500:
+            raise requests.RequestException(f"trust-service returned {resp.status_code}")
+        return resp
 
     def _trust_score(user_id):
+        # Returns None when trust-service is unavailable, so the participant stays pending.
         try:
-            resp = requests.get(
-                f"{trust_base_url}/trust-scores/{user_id}",
-                timeout=request_timeout,
-            )
+            resp = trust_breaker.call(_fetch_trust_score, user_id)
             if resp.status_code == 200:
                 payload = resp.json()
                 return float(payload.get("data", {}).get("score", trust_default_score))
+        except CircuitBreakerOpenError as e:
+            app.logger.warning(f"trust-service circuit open, participation left pending: {e}")
+            return None
         except (requests.RequestException, ValueError) as e:
-            app.logger.warning(f"trust-service unavailable, using default score: {e}")
+            app.logger.warning(f"trust-service unavailable, participation left pending: {e}")
+            return None
         return trust_default_score
 
     def _user_has_overlap(user_id, new_event):
         try:
-            resp = _io_get(f"/users/{user_id}/events")
+            resp = repo.list_user_events(user_id)
         except requests.RequestException:
             return False
         if resp.status_code != 200:
@@ -126,11 +142,19 @@ def create_app():
                 return True
         return False
 
+    join_chain = build_join_chain(
+        EventOpenValidator(),
+        NotOwnerValidator(),
+        NoOverlapValidator(_user_has_overlap),
+    )
+    private_join_chain = PrivateEventValidator()
+    private_join_chain.set_next(join_chain)
+
     def _viewer_friend_ids(viewer_id):
         if viewer_id is None:
             return set()
         try:
-            resp = _io_get(f"/friendships/{viewer_id}")
+            resp = repo.list_friendships(viewer_id)
         except requests.RequestException:
             return set()
         if resp.status_code != 200:
@@ -145,7 +169,7 @@ def create_app():
 
     def _enrich_event(event, viewer_id=None):
         try:
-            resp = _io_get(f"/events/{event['id']}/participants")
+            resp = repo.list_participants(event["id"])
             participants = resp.json().get("data", []) if resp.status_code == 200 else []
         except requests.RequestException:
             participants = []
@@ -157,28 +181,25 @@ def create_app():
         return event
 
     def _join_flow(event_id, user_id):
-        ev_resp = _io_get(f"/events/{event_id}")
+        ev_resp = repo.get_event(event_id)
         if ev_resp.status_code == 404:
             return jsonify({"success": False, "error": "event not found"}), 404
         if ev_resp.status_code != 200:
             return jsonify({"success": False, "error": "failed to load event"}), 502
         event = ev_resp.json()["data"]
-        if event.get("status") != "open":
-            return jsonify({"success": False, "error": "event is not open for joining"}), 409
-        if event["owner_id"] == user_id:
-            return jsonify({"success": False, "error": "owner cannot join their own event"}), 409
-        if _user_has_overlap(user_id, event):
-            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
+        error = join_chain.validate(event, user_id)
+        if error:
+            return jsonify({"success": False, "error": error[0]}), error[1]
         score = _trust_score(user_id)
-        desired_status = "confirmed" if score >= trust_threshold else "pending"
-        resp = _io_post(
-            f"/events/{event_id}/participants",
-            json={"user_id": user_id, "status": desired_status},
+        desired_status = "confirmed" if score is not None and score >= trust_threshold else "pending"
+        resp = repo.add_participant(
+            event_id,
+            {"user_id": user_id, "status": desired_status},
         )
         if resp.status_code == 409 and desired_status == "confirmed":
-            resp = _io_post(
-                f"/events/{event_id}/participants",
-                json={"user_id": user_id, "status": "pending"},
+            resp = repo.add_participant(
+                event_id,
+                {"user_id": user_id, "status": "pending"},
             )
             desired_status = "pending"
         if resp.status_code not in (200, 201):
@@ -237,7 +258,7 @@ def create_app():
             "status": "open",
         }
         try:
-            resp = _io_post("/events", json=payload)
+            resp = repo.create_event(payload)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -250,9 +271,9 @@ def create_app():
         new_event_id = body["data"]["id"]
         app.logger.info(f"event created by user {user_id}: {new_event_id}")
         try:
-            part_resp = _io_post(
-                f"/events/{new_event_id}/participants",
-                json={"user_id": user_id, "status": "confirmed", "role": "organizer"},
+            part_resp = repo.add_participant(
+                new_event_id,
+                {"user_id": user_id, "status": "confirmed", "role": "organizer"},
             )
             if part_resp.status_code not in (200, 201):
                 app.logger.warning(
@@ -284,14 +305,14 @@ def create_app():
             if err:
                 return jsonify({"success": False, "error": err[0]}), err[1]
             try:
-                resp = _io_get(f"/users/{user_id}/events")
+                resp = repo.list_user_events(user_id)
             except requests.RequestException as e:
                 app.logger.error(f"io-service unreachable: {e}")
                 return jsonify({"success": False, "error": "io-service unreachable"}), 503
             body = resp.json() if resp.content else {"data": []}
             return jsonify({"success": True, "data": body.get("data", [])}), resp.status_code
         try:
-            resp = _io_get("/events", params=params)
+            resp = repo.list_events(params)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -314,7 +335,7 @@ def create_app():
     def get_event(event_id):
         viewer_id, _ = _current_user()
         try:
-            resp = _io_get(f"/events/{event_id}")
+            resp = repo.get_event(event_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -341,22 +362,17 @@ def create_app():
 
     def _join_private_flow(event, user_id):
         event_id = event["id"]
-        if event.get("visibility") != "private":
-            return jsonify({"success": False, "error": "event is not private"}), 400
-        if event.get("status") != "open":
-            return jsonify({"success": False, "error": "event is not open for joining"}), 409
-        if event["owner_id"] == user_id:
-            return jsonify({"success": False, "error": "owner cannot join their own event"}), 409
-        if _user_has_overlap(user_id, event):
-            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
-        resp = _io_post(
-            f"/events/{event_id}/participants",
-            json={"user_id": user_id, "status": "confirmed"},
+        error = private_join_chain.validate(event, user_id)
+        if error:
+            return jsonify({"success": False, "error": error[0]}), error[1]
+        resp = repo.add_participant(
+            event_id,
+            {"user_id": user_id, "status": "confirmed"},
         )
         if resp.status_code == 409:
-            resp = _io_post(
-                f"/events/{event_id}/participants",
-                json={"user_id": user_id, "status": "pending"},
+            resp = repo.add_participant(
+                event_id,
+                {"user_id": user_id, "status": "pending"},
             )
             final_status = "pending"
         else:
@@ -383,7 +399,7 @@ def create_app():
         if not code:
             return jsonify({"success": False, "error": "private_code is required"}), 400
         try:
-            ev_resp = _io_get(f"/events/by-code/{code}")
+            ev_resp = repo.get_event_by_code(code)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -408,7 +424,7 @@ def create_app():
         if not code:
             return jsonify({"success": False, "error": "private_code is required"}), 400
         try:
-            ev_resp = _io_get(f"/events/{event_id}")
+            ev_resp = repo.get_event(event_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -431,7 +447,7 @@ def create_app():
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
         try:
-            ev_resp = _io_get(f"/events/{event_id}")
+            ev_resp = repo.get_event(event_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -443,9 +459,13 @@ def create_app():
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can approve participants"}), 403
         try:
-            resp = _io_patch(
-                f"/events/{event_id}/participants/{target_uid}",
-                json={"status": "confirmed"},
+            transition_err = _participant_transition_error(event_id, target_uid, "confirmed")
+            if transition_err:
+                return jsonify({"success": False, "error": transition_err[0]}), transition_err[1]
+            resp = repo.update_participant(
+                event_id,
+                target_uid,
+                {"status": "confirmed"},
             )
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
@@ -462,7 +482,7 @@ def create_app():
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
         try:
-            resp = _io_delete(f"/events/{event_id}/participants/{user_id}")
+            resp = repo.remove_participant(event_id, user_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -476,7 +496,7 @@ def create_app():
 
     def _load_event(event_id):
         try:
-            ev_resp = _io_get(f"/events/{event_id}")
+            ev_resp = repo.get_event(event_id)
         except requests.RequestException as e:
             return None, ("io-service unreachable", 503), str(e)
         if ev_resp.status_code == 404:
@@ -485,8 +505,26 @@ def create_app():
             return None, ("failed to load event", 502), None
         return ev_resp.json()["data"], None, None
 
+    def _participant_statuses(event_id):
+        p_resp = repo.list_participants(event_id)
+        if p_resp.status_code != 200:
+            return None
+        return {p["user_id"]: p.get("status") for p in p_resp.json().get("data", [])}
+
+    def _participant_transition_error(event_id, target_uid, new_status):
+        statuses = _participant_statuses(event_id)
+        if statuses is None:
+            return "failed to load participants", 502
+        if target_uid not in statuses:
+            return "participant not found", 404
+        current = statuses[target_uid]
+        if not participant_state(current).can_transition_to(new_status):
+            return f"cannot change participant status from '{current}' to '{new_status}'", 409
+        return None
+
     def _apply_attendance(event_id, attendance_map):
         failures = []
+        statuses = _participant_statuses(event_id) or {}
         for uid, present in attendance_map.items():
             try:
                 uid_int = int(uid)
@@ -494,10 +532,18 @@ def create_app():
                 failures.append({"user_id": uid, "error": "invalid user id"})
                 continue
             new_status = "attended" if present else "no_show"
+            current = statuses.get(uid_int)
+            if current is not None and not participant_state(current).can_transition_to(new_status):
+                failures.append({
+                    "user_id": uid_int,
+                    "error": f"cannot change participant status from '{current}' to '{new_status}'",
+                })
+                continue
             try:
-                r = _io_patch(
-                    f"/events/{event_id}/participants/{uid_int}",
-                    json={"status": new_status},
+                r = repo.update_participant(
+                    event_id,
+                    uid_int,
+                    {"status": new_status},
                 )
             except requests.RequestException as e:
                 failures.append({"user_id": uid_int, "error": str(e)})
@@ -564,7 +610,7 @@ def create_app():
         if start is not None and datetime.now(start.tzinfo or timezone.utc) >= start:
             return jsonify({"success": False, "error": "cannot kick after the event has started"}), 409
         try:
-            resp = _io_delete(f"/events/{event_id}/participants/{target_uid}")
+            resp = repo.remove_participant(event_id, target_uid)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -588,15 +634,15 @@ def create_app():
             return jsonify({"success": False, "error": load_err[0]}), load_err[1]
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can invite"}), 403
-        if event.get("status") != "open":
+        if not event_state(event.get("status")).accepts_participants:
             return jsonify({"success": False, "error": "event is not open"}), 409
         friends = _viewer_friend_ids(user_id)
         if friend_uid not in friends:
             return jsonify({"success": False, "error": "user is not an accepted friend"}), 403
         try:
-            resp = _io_post(
-                f"/events/{event_id}/participants",
-                json={"user_id": friend_uid, "status": "pending", "role": "invited"},
+            resp = repo.add_participant(
+                event_id,
+                {"user_id": friend_uid, "status": "pending", "role": "invited"},
             )
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
@@ -617,10 +663,10 @@ def create_app():
         event, load_err, _ = _load_event(event_id)
         if load_err:
             return jsonify({"success": False, "error": load_err[0]}), load_err[1]
-        if event.get("status") != "open":
+        if not event_state(event.get("status")).accepts_participants:
             return jsonify({"success": False, "error": "event is not open"}), 409
         try:
-            p_resp = _io_get(f"/events/{event_id}/participants")
+            p_resp = repo.list_participants(event_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -636,9 +682,10 @@ def create_app():
         if _user_has_overlap(user_id, event):
             return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
         try:
-            resp = _io_patch(
-                f"/events/{event_id}/participants/{user_id}",
-                json={"status": "confirmed", "role": "player"},
+            resp = repo.update_participant(
+                event_id,
+                user_id,
+                {"status": "confirmed", "role": "player"},
             )
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
@@ -655,7 +702,7 @@ def create_app():
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
         try:
-            p_resp = _io_get(f"/events/{event_id}/participants")
+            p_resp = repo.list_participants(event_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -671,7 +718,7 @@ def create_app():
         if not match:
             return jsonify({"success": False, "error": "no pending invitation for this event"}), 404
         try:
-            resp = _io_delete(f"/events/{event_id}/participants/{user_id}")
+            resp = repo.remove_participant(event_id, user_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -691,10 +738,10 @@ def create_app():
             return jsonify({"success": False, "error": load_err[0]}), load_err[1]
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can start the event"}), 403
-        if event.get("status") != "open":
+        if not event_state(event.get("status")).can_transition_to("in_progress"):
             return jsonify({"success": False, "error": f"event status must be 'open' to start (currently: {event.get('status')})"}), 409
         try:
-            resp = _io_put(f"/events/{event_id}", json={"status": "in_progress"})
+            resp = repo.update_event(event_id, {"status": "in_progress"})
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -715,9 +762,13 @@ def create_app():
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can reject participants"}), 403
         try:
-            resp = _io_patch(
-                f"/events/{event_id}/participants/{target_uid}",
-                json={"status": "rejected"},
+            transition_err = _participant_transition_error(event_id, target_uid, "rejected")
+            if transition_err:
+                return jsonify({"success": False, "error": transition_err[0]}), transition_err[1]
+            resp = repo.update_participant(
+                event_id,
+                target_uid,
+                {"status": "rejected"},
             )
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
@@ -735,7 +786,7 @@ def create_app():
             return jsonify({"success": False, "error": err[0]}), err[1]
         now_iso = datetime.now(timezone.utc).isoformat()
         try:
-            mine_resp = _io_get(f"/users/{user_id}/events")
+            mine_resp = repo.list_user_events(user_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -743,7 +794,7 @@ def create_app():
         my_event_ids = {e["id"] for e in my_events}
         favourite_sport = None
         try:
-            user_resp = _io_get(f"/users/{user_id}")
+            user_resp = repo.get_user(user_id)
             if user_resp.status_code == 200:
                 favourite_sport = (user_resp.json().get("data") or {}).get("favourite_sport")
         except requests.RequestException as e:
@@ -757,7 +808,7 @@ def create_app():
             favourite_sport = max(sport_counts, key=sport_counts.get) if sport_counts else None
         fav_lc = favourite_sport.lower() if favourite_sport else None
         try:
-            resp = _io_get("/events", params={"visibility": "public", "status": "open", "from": now_iso})
+            resp = repo.list_events({"visibility": "public", "status": "open", "from": now_iso})
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -792,7 +843,7 @@ def create_app():
             return jsonify({"success": False, "error": load_err[0]}), load_err[1]
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can complete the event"}), 403
-        if event.get("status") == "completed":
+        if not event_state(event.get("status")).can_transition_to("completed"):
             return jsonify({"success": False, "error": "event already completed"}), 409
         data = flask_request.get_json(silent=True) or {}
         attendance = data.get("attendance")
@@ -809,7 +860,7 @@ def create_app():
                 app.logger.error(f"io-service unreachable: {e}")
                 return jsonify({"success": False, "error": "io-service unreachable"}), 503
         try:
-            resp = _io_put(f"/events/{event_id}", json={"status": "completed"})
+            resp = repo.update_event(event_id, {"status": "completed"})
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -817,12 +868,13 @@ def create_app():
         if resp.status_code != 200:
             return jsonify({"success": False, "error": body.get("error", "failed to complete event")}), resp.status_code
         try:
-            requests.post(
+            trust_breaker.call(
+                requests.post,
                 f"{trust_base_url}/trust-scores/recalculate",
                 json={"event_id": event_id},
                 timeout=request_timeout,
             )
-        except requests.RequestException as e:
+        except (requests.RequestException, CircuitBreakerOpenError) as e:
             app.logger.warning(f"trust-service notify failed: {e}")
         app.logger.info(f"event {event_id} marked completed by user {user_id}")
         return jsonify({

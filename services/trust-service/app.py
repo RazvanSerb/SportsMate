@@ -5,6 +5,8 @@ import requests
 import jwt
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request as flask_request
+from repository import HttpTrustRepository
+from scoring import create_strategy
 
 
 def create_app():
@@ -18,6 +20,7 @@ def create_app():
     feedback_weight = float(os.environ.get("TRUST_FEEDBACK_WEIGHT", "0.6"))
     default_score = float(os.environ.get("TRUST_DEFAULT_SCORE", "5.0"))
     low_threshold = float(os.environ.get("TRUST_LOW_THRESHOLD", "3.0"))
+    scoring_strategy_name = os.environ.get("TRUST_SCORING_STRATEGY", "weighted")
     score_min = 1.0
     score_max = 5.0
 
@@ -40,6 +43,16 @@ def create_app():
     handler.setFormatter(JSONFormatter())
     app.logger.handlers = [handler]
     app.logger.setLevel(logging.INFO)
+
+    repo = HttpTrustRepository(io_base_url, request_timeout)
+    scoring_strategy = create_strategy(
+        scoring_strategy_name,
+        default_score,
+        score_min,
+        score_max,
+        attendance_weight,
+        feedback_weight,
+    )
 
     def _current_user():
         auth_header = flask_request.headers.get("Authorization", "")
@@ -65,18 +78,9 @@ def create_app():
                 return None, ("invalid X-User-Id header", 400)
         return None, ("authentication required", 401)
 
-    def _io_get(path, **kwargs):
-        return requests.get(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
-
-    def _io_post(path, **kwargs):
-        return requests.post(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
-
-    def _io_put(path, **kwargs):
-        return requests.put(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
-
     def _attendance_rate(user_id):
         try:
-            resp = _io_get(f"/users/{user_id}/events", params={"role": "participant"})
+            resp = repo.list_user_events(user_id, "participant")
         except requests.RequestException:
             return None
         if resp.status_code != 200:
@@ -91,7 +95,7 @@ def create_app():
 
     def _avg_feedback(user_id):
         try:
-            resp = _io_get(f"/feedback/{user_id}")
+            resp = repo.list_feedback(user_id)
         except requests.RequestException:
             return None
         if resp.status_code != 200:
@@ -104,20 +108,11 @@ def create_app():
     def _compute_score(user_id):
         attendance = _attendance_rate(user_id)
         feedback = _avg_feedback(user_id)
-        if attendance is None and feedback is None:
-            return default_score
-        attendance_component = (
-            score_min + (score_max - score_min) * attendance
-            if attendance is not None
-            else default_score
-        )
-        feedback_component = feedback if feedback is not None else default_score
-        score = attendance_weight * attendance_component + feedback_weight * feedback_component
-        return max(score_min, min(score_max, round(score, 2)))
+        return scoring_strategy.compute(attendance, feedback)
 
     def _persist_score(user_id, score):
         try:
-            resp = _io_put(f"/trust-scores/{user_id}", json={"score": score})
+            resp = repo.save_trust_score(user_id, score)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable while persisting score: {e}")
             return None
@@ -140,7 +135,7 @@ def create_app():
     @app.route("/trust-scores/<int:user_id>", methods=["GET"])
     def get_trust_score(user_id):
         try:
-            resp = _io_get(f"/trust-scores/{user_id}")
+            resp = repo.get_trust_score(user_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -175,7 +170,7 @@ def create_app():
         if not isinstance(data["score"], int) or not (1 <= data["score"] <= 5):
             return jsonify({"success": False, "error": "score must be an integer between 1 and 5"}), 400
         try:
-            parts_resp = _io_get(f"/events/{data['event_id']}/participants")
+            parts_resp = repo.list_participants(data["event_id"])
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -204,7 +199,7 @@ def create_app():
             "score": data["score"],
         }
         try:
-            resp = _io_post("/feedback", json=payload)
+            resp = repo.create_feedback(payload)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
@@ -236,7 +231,7 @@ def create_app():
         if not event_id:
             return jsonify({"success": False, "error": "event_id is required"}), 400
         try:
-            resp = _io_get(f"/events/{event_id}/participants")
+            resp = repo.list_participants(event_id)
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503

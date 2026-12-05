@@ -189,6 +189,7 @@ services:
       SERVICE_NAME: trust-service
       IO_BASE_URL: http://io-service:5000
       TRUST_LOW_THRESHOLD: "3.0"
+      TRUST_SCORING_STRATEGY: weighted
     networks:
       - gateway-net
       - logging-net
