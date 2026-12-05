@@ -321,3 +321,29 @@ def test_kick_with_naive_start_time(trust):
     resp = _client(repo).delete(f"/events/7/kick/{PLAYER}", headers=_headers(ORGANIZER))
     assert resp.status_code == 200
     assert PLAYER not in repo.participants[7]
+
+
+def test_create_event_naive_time_against_aware_stored_events(trust):
+    repo = InMemoryEventRepository(
+        user_events={ORGANIZER: [{
+            "id": 99,
+            "status": "open",
+            "membership": "organizer",
+            "start_time": "2099-02-01T11:00:00+00:00",
+            "end_time": "2099-02-01T13:00:00+00:00",
+        }]},
+    )
+    client = _client(repo)
+    body = {"sport": "Football", "location": "Arena", "max_players": 10}
+    resp = client.post(
+        "/events",
+        json={**body, "start_time": "2099-02-01T10:00:00", "end_time": "2099-02-01T12:00:00"},
+        headers=_headers(ORGANIZER),
+    )
+    assert resp.status_code == 409
+    resp = client.post(
+        "/events",
+        json={**body, "start_time": "2099-02-01T14:00:00", "end_time": "2099-02-01T15:00:00+00:00"},
+        headers=_headers(ORGANIZER),
+    )
+    assert resp.status_code == 201

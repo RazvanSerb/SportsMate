@@ -113,6 +113,12 @@ def create_app(repository=None):
             return None
         return trust_default_score
 
+    def _as_utc(value):
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+
     def _user_has_overlap(user_id, new_event):
         try:
             resp = repo.list_user_events(user_id)
@@ -121,8 +127,8 @@ def create_app(repository=None):
         if resp.status_code != 200:
             return False
         try:
-            new_start = datetime.fromisoformat(new_event["start_time"])
-            new_end = datetime.fromisoformat(new_event["end_time"])
+            new_start = _as_utc(new_event["start_time"])
+            new_end = _as_utc(new_event["end_time"])
         except (KeyError, ValueError):
             return False
         new_id = new_event.get("id")
@@ -134,8 +140,8 @@ def create_app(repository=None):
             if ev.get("membership") in ("rejected", "no_show"):
                 continue
             try:
-                start = datetime.fromisoformat(ev["start_time"])
-                end = datetime.fromisoformat(ev["end_time"])
+                start = _as_utc(ev["start_time"])
+                end = _as_utc(ev["end_time"])
             except (KeyError, ValueError):
                 continue
             if start < new_end and new_start < end:
@@ -232,8 +238,8 @@ def create_app(repository=None):
         if missing:
             return jsonify({"success": False, "error": f"missing fields: {', '.join(missing)}"}), 400
         try:
-            start_time = datetime.fromisoformat(data["start_time"])
-            end_time = datetime.fromisoformat(data["end_time"])
+            start_time = _as_utc(data["start_time"])
+            end_time = _as_utc(data["end_time"])
         except (ValueError, TypeError):
             return jsonify({"success": False, "error": "invalid datetime format (use iso 8601)"}), 400
         if end_time <= start_time:
