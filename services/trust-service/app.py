@@ -18,6 +18,9 @@ def create_app():
     feedback_weight = float(os.environ.get("TRUST_FEEDBACK_WEIGHT", "0.6"))
     default_score = float(os.environ.get("TRUST_DEFAULT_SCORE", "5.0"))
     low_threshold = float(os.environ.get("TRUST_LOW_THRESHOLD", "3.0"))
+    scoring_strategy_name = os.environ.get("TRUST_SCORING_STRATEGY", "weighted")
+    if scoring_strategy_name not in ("weighted", "attendance_only"):
+        raise ValueError(f"unknown trust score strategy: {scoring_strategy_name}")
     score_min = 1.0
     score_max = 5.0
 
@@ -99,6 +102,10 @@ def create_app():
     def _compute_score(user_id):
         attendance = _attendance_rate(user_id)
         feedback = _avg_feedback(user_id)
+        if scoring_strategy_name == "attendance_only":
+            if attendance is None:
+                return default_score
+            return max(score_min, min(score_max, round(score_min + (score_max - score_min) * attendance, 2)))
         if attendance is None and feedback is None:
             return default_score
         attendance_component = (

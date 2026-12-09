@@ -21,6 +21,12 @@ def create_app():
     trust_threshold = float(os.environ.get("TRUST_THRESHOLD", "3.0"))
     trust_default_score = float(os.environ.get("TRUST_DEFAULT_SCORE", "5.0"))
     request_timeout = int(os.environ.get("HTTP_TIMEOUT", "10"))
+    participant_transitions = {
+        "pending": ("confirmed", "rejected"),
+        "confirmed": ("attended", "no_show"),
+        "attended": ("attended", "no_show"),
+        "no_show": ("attended", "no_show"),
+    }
     code_format = re.compile(r"[A-Z0-9]{6,32}")
     code_max_attempts = int(os.environ.get("PRIVATE_CODE_MAX_ATTEMPTS", "5"))
     code_window = int(os.environ.get("PRIVATE_CODE_WINDOW_SECONDS", "600"))
@@ -98,12 +104,21 @@ def create_app():
                 f"{trust_base_url}/trust-scores/{user_id}",
                 timeout=request_timeout,
             )
+            if resp.status_code >= 500:
+                raise requests.RequestException(f"trust-service returned {resp.status_code}")
             if resp.status_code == 200:
                 payload = resp.json()
                 return float(payload.get("data", {}).get("score", trust_default_score))
         except (requests.RequestException, ValueError) as e:
-            app.logger.warning(f"trust-service unavailable, using default score: {e}")
+            app.logger.warning(f"trust-service unavailable, participation left pending: {e}")
+            return None
         return trust_default_score
+
+    def _as_utc(value):
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
 
     def _user_has_overlap(user_id, new_event):
         try:
@@ -113,8 +128,8 @@ def create_app():
         if resp.status_code != 200:
             return False
         try:
-            new_start = datetime.fromisoformat(new_event["start_time"])
-            new_end = datetime.fromisoformat(new_event["end_time"])
+            new_start = _as_utc(new_event["start_time"])
+            new_end = _as_utc(new_event["end_time"])
         except (KeyError, ValueError):
             return False
         new_id = new_event.get("id")
@@ -126,8 +141,8 @@ def create_app():
             if ev.get("membership") in ("rejected", "no_show"):
                 continue
             try:
-                start = datetime.fromisoformat(ev["start_time"])
-                end = datetime.fromisoformat(ev["end_time"])
+                start = _as_utc(ev["start_time"])
+                end = _as_utc(ev["end_time"])
             except (KeyError, ValueError):
                 continue
             if start < new_end and new_start < end:
@@ -180,7 +195,7 @@ def create_app():
         if _user_has_overlap(user_id, event):
             return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
         score = _trust_score(user_id)
-        desired_status = "confirmed" if score >= trust_threshold else "pending"
+        desired_status = "confirmed" if score is not None and score >= trust_threshold else "pending"
         resp = _io_post(
             f"/events/{event_id}/participants",
             json={"user_id": user_id, "status": desired_status},
@@ -221,8 +236,8 @@ def create_app():
         if missing:
             return jsonify({"success": False, "error": f"missing fields: {', '.join(missing)}"}), 400
         try:
-            start_time = datetime.fromisoformat(data["start_time"])
-            end_time = datetime.fromisoformat(data["end_time"])
+            start_time = _as_utc(data["start_time"])
+            end_time = _as_utc(data["end_time"])
         except (ValueError, TypeError):
             return jsonify({"success": False, "error": "invalid datetime format (use iso 8601)"}), 400
         if end_time <= start_time:
@@ -315,6 +330,8 @@ def create_app():
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
         body = resp.json() if resp.content else {"data": []}
+        if resp.status_code != 200:
+            return jsonify({"success": False, "error": body.get("error", "failed to load events")}), resp.status_code
         now_dt = datetime.now(timezone.utc)
         events = []
         for ev in body.get("data", []):
@@ -473,6 +490,9 @@ def create_app():
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can approve participants"}), 403
         try:
+            transition_err = _participant_transition_error(event_id, target_uid, "confirmed")
+            if transition_err:
+                return jsonify({"success": False, "error": transition_err[0]}), transition_err[1]
             resp = _io_patch(
                 f"/events/{event_id}/participants/{target_uid}",
                 json={"status": "confirmed"},
@@ -520,8 +540,26 @@ def create_app():
             return None, ("failed to load event", 502), None
         return ev_resp.json()["data"], None, None
 
+    def _participant_statuses(event_id):
+        p_resp = _io_get(f"/events/{event_id}/participants")
+        if p_resp.status_code != 200:
+            return None
+        return {p["user_id"]: p.get("status") for p in p_resp.json().get("data", [])}
+
+    def _participant_transition_error(event_id, target_uid, new_status):
+        statuses = _participant_statuses(event_id)
+        if statuses is None:
+            return "failed to load participants", 502
+        if target_uid not in statuses:
+            return "participant not found", 404
+        current = statuses[target_uid]
+        if new_status not in participant_transitions.get(current, ()):
+            return f"cannot change participant status from '{current}' to '{new_status}'", 409
+        return None
+
     def _apply_attendance(event_id, attendance_map):
         failures = []
+        statuses = _participant_statuses(event_id) or {}
         for uid, present in attendance_map.items():
             try:
                 uid_int = int(uid)
@@ -529,6 +567,13 @@ def create_app():
                 failures.append({"user_id": uid, "error": "invalid user id"})
                 continue
             new_status = "attended" if present else "no_show"
+            current = statuses.get(uid_int)
+            if current is not None and new_status not in participant_transitions.get(current, ()):
+                failures.append({
+                    "user_id": uid_int,
+                    "error": f"cannot change participant status from '{current}' to '{new_status}'",
+                })
+                continue
             try:
                 r = _io_patch(
                     f"/events/{event_id}/participants/{uid_int}",
@@ -596,7 +641,9 @@ def create_app():
             start = datetime.fromisoformat(event["start_time"])
         except (KeyError, ValueError):
             start = None
-        if start is not None and datetime.now(start.tzinfo or timezone.utc) >= start:
+        if start is not None and start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if start is not None and datetime.now(timezone.utc) >= start:
             return jsonify({"success": False, "error": "cannot kick after the event has started"}), 409
         try:
             resp = _io_delete(f"/events/{event_id}/participants/{target_uid}")
@@ -750,6 +797,9 @@ def create_app():
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can reject participants"}), 403
         try:
+            transition_err = _participant_transition_error(event_id, target_uid, "rejected")
+            if transition_err:
+                return jsonify({"success": False, "error": transition_err[0]}), transition_err[1]
             resp = _io_patch(
                 f"/events/{event_id}/participants/{target_uid}",
                 json={"status": "rejected"},
@@ -827,7 +877,7 @@ def create_app():
             return jsonify({"success": False, "error": load_err[0]}), load_err[1]
         if event["owner_id"] != user_id:
             return jsonify({"success": False, "error": "only the organizer can complete the event"}), 403
-        if event.get("status") == "completed":
+        if event.get("status") not in ("open", "in_progress"):
             return jsonify({"success": False, "error": "event already completed"}), 409
         data = flask_request.get_json(silent=True) or {}
         attendance = data.get("attendance")

@@ -1,3 +1,5 @@
+import pytest
+
 import app as app_module
 
 
@@ -172,3 +174,25 @@ def test_rejected_or_waitlisted_events_do_not_count_as_absences(client, monkeypa
     )
     resp = client.post("/trust-scores/7/recalculate")
     assert resp.get_json()["data"]["score"] == 5.0
+
+
+def test_attendance_only_strategy_ignores_feedback(monkeypatch):
+    def fake_get(url, timeout=None, **kw):
+        if url.endswith("/events"):
+            return _FakeResp(200, {"data": [{"id": 1, "status": "completed", "membership": "attended"}]})
+        return _FakeResp(200, {"data": [{"score": 1}]})
+
+    monkeypatch.setenv("TRUST_SCORING_STRATEGY", "attendance_only")
+    monkeypatch.setattr(app_module.requests, "get", fake_get)
+    monkeypatch.setattr(
+        app_module.requests, "put",
+        lambda url, json=None, timeout=None, **kw: _FakeResp(200, {"data": {}}),
+    )
+    resp = app_module.create_app().test_client().post("/trust-scores/7/recalculate")
+    assert resp.get_json()["data"]["score"] == 5.0
+
+
+def test_unknown_scoring_strategy_is_rejected(monkeypatch):
+    monkeypatch.setenv("TRUST_SCORING_STRATEGY", "nope")
+    with pytest.raises(ValueError):
+        app_module.create_app()

@@ -198,6 +198,7 @@ services:
       IO_BASE_URL: http://io-service:5000
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is not set, run make up or export it}
       TRUST_LOW_THRESHOLD: "3.0"
+      TRUST_SCORING_STRATEGY: weighted
     networks:
       - gateway-net
       - logging-net
