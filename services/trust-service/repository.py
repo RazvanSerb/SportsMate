@@ -20,6 +20,10 @@ class TrustRepository(ABC):
         pass
 
     @abstractmethod
+    def list_given_feedback(self, reviewer_id, params):
+        pass
+
+    @abstractmethod
     def create_feedback(self, payload):
         pass
 
@@ -57,6 +61,9 @@ class HttpTrustRepository(TrustRepository):
 
     def list_feedback(self, user_id):
         return self._get(f"/feedback/{user_id}")
+
+    def list_given_feedback(self, reviewer_id, params):
+        return self._get(f"/feedback/by-reviewer/{reviewer_id}", params=params)
 
     def create_feedback(self, payload):
         return self._post("/feedback", json=payload)

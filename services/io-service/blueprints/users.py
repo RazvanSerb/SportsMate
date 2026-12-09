@@ -1,4 +1,5 @@
 from flask import Blueprint, request, jsonify
+from sqlalchemy import func
 from database import db, User
 
 users_bp = Blueprint("users", __name__)
@@ -14,7 +15,7 @@ def create_user():
     pass_hash = data.get("pass_hash")
     if not username or not email or not pass_hash:
         return jsonify({"success": False, "error": "username, email and pass_hash are required"}), 400
-    if User.query.filter_by(username=username).first():
+    if User.query.filter(func.lower(User.username) == username.lower()).first():
         return jsonify({"success": False, "error": "username already exists"}), 409
     if User.query.filter_by(email=email).first():
         return jsonify({"success": False, "error": "email already exists"}), 409
@@ -43,7 +44,7 @@ def update_user(user_id):
     if not data:
         return jsonify({"success": False, "error": "request body must be JSON"}), 400
     if "username" in data:
-        existing = User.query.filter_by(username=data["username"]).first()
+        existing = User.query.filter(func.lower(User.username) == data["username"].lower()).first()
         if existing and existing.id != user_id:
             return jsonify({"success": False, "error": "username already exists"}), 409
         user.username = data["username"]
@@ -72,7 +73,6 @@ def delete_user(user_id):
 
 @users_bp.route("/users/by-username/<string:username>", methods=["GET"])
 def get_user_by_username(username):
-    from sqlalchemy import func
     user = User.query.filter(func.lower(User.username) == username.lower()).first()
     if not user:
         return jsonify({"success": False, "error": "user not found"}), 404

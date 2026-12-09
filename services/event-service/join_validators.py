@@ -30,6 +30,13 @@ class JoinValidator(ABC):
         pass
 
 
+class PublicEventValidator(JoinValidator):
+    def check(self, event, user_id):
+        if event.get("visibility") == "private":
+            return "private events can only be joined with their code", 403
+        return None
+
+
 class PrivateEventValidator(JoinValidator):
     def check(self, event, user_id):
         if event.get("visibility") != "private":

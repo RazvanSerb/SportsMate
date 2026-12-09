@@ -99,7 +99,7 @@ export const eventService = {
     return api.get<ApiResponse<Participant[]>>(`/events/${eventId}/participants`);
   },
 
-  getUserEvents(_userId: number) {
-    return api.get<ApiResponse<EventWithMembership[]>>('/events?mine=true');
+  getUserEvents(userId: number) {
+    return api.get<ApiResponse<EventWithMembership[]>>(`/events?mine=true&user_id=${userId}`);
   },
 };
