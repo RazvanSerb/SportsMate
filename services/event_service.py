@@ -1,4 +1,6 @@
 import hashlib
+import re
+import time
 import jwt
 from datetime import datetime, timezone
 from flask import Blueprint, current_app, jsonify, request as flask_request
@@ -8,6 +10,8 @@ from social_service import touch_channel
 from trust_service import recalculate_event
 
 events_bp = Blueprint("event_api", __name__)
+
+CODE_FORMAT = re.compile(r"[A-Z0-9]{6,32}")
 
 
 def jwt_secret():
@@ -22,10 +26,29 @@ def trust_default_score():
     return current_app.config["TRUST_DEFAULT_SCORE"]
 
 
+def code_max_attempts():
+    return current_app.config["PRIVATE_CODE_MAX_ATTEMPTS"]
+
+
+def code_window():
+    return current_app.config["PRIVATE_CODE_WINDOW_SECONDS"]
+
+
 def hash_code(code):
     if code is None:
         return None
     return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def clean_code(code):
+    return code.strip().upper() if isinstance(code, str) else ""
+
+
+def recent_wrong_codes(user_id):
+    wrong_codes = current_app.extensions.setdefault("wrong_private_codes", {})
+    cutoff = time.time() - code_window()
+    wrong_codes[user_id] = [t for t in wrong_codes.get(user_id, []) if t > cutoff]
+    return wrong_codes[user_id]
 
 
 def read(result):
@@ -50,12 +73,6 @@ def current_user():
             return None, ("token expired", 401)
         except jwt.InvalidTokenError as e:
             return None, (f"invalid token: {e}", 401)
-    header_uid = flask_request.headers.get("X-User-Id")
-    if header_uid:
-        try:
-            return int(header_uid), None
-        except ValueError:
-            return None, ("invalid X-User-Id header", 400)
     return None, ("authentication required", 401)
 
 def trust_score(user_id):
@@ -124,6 +141,8 @@ def join_flow(event_id, user_id):
     if status != 200:
         return jsonify({"success": False, "error": "failed to load event"}), 502
     event = body["data"]
+    if event.get("visibility") == "private":
+        return jsonify({"success": False, "error": "private events can only be joined with their code"}), 403
     if event.get("status") != "open":
         return jsonify({"success": False, "error": "event is not open for joining"}), 409
     if event["owner_id"] == user_id:
@@ -171,9 +190,9 @@ def create_event():
     visibility = data.get("visibility", "public")
     if visibility not in ("public", "private"):
         return jsonify({"success": False, "error": "visibility must be public or private"}), 400
-    private_code = data.get("private_code")
-    if visibility == "private" and not private_code:
-        return jsonify({"success": False, "error": "private events require private_code"}), 400
+    private_code = clean_code(data.get("private_code"))
+    if visibility == "private" and not CODE_FORMAT.fullmatch(private_code):
+        return jsonify({"success": False, "error": "private events require a private_code of at least 6 letters or digits"}), 400
     if user_has_overlap(user_id, {"start_time": data["start_time"], "end_time": data["end_time"]}):
         return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
     payload = {
@@ -219,8 +238,17 @@ def list_events():
         user_id, err = current_user()
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
-        status, body = read(participants.list_user_events(user_id))
-        return jsonify({"success": True, "data": body.get("data", [])}), status
+        target_uid = flask_request.args.get("user_id", type=int) or user_id
+        if target_uid != user_id and target_uid not in viewer_friend_ids(user_id):
+            return jsonify({"success": False, "error": "you can only view your friends' events"}), 403
+        status, body = read(participants.list_user_events(target_uid))
+        found = body.get("data", [])
+        if target_uid != user_id:
+            found = [
+                {k: v for k, v in ev.items() if k != "private_code"}
+                for ev in found if ev.get("visibility") != "private"
+            ]
+        return jsonify({"success": True, "data": found}), status
     status, body = read(event_records.list_events(
         sport=params.get("sport"),
         location=params.get("location"),
@@ -257,6 +285,8 @@ def get_event(event_id):
     if viewer_id != event.get("owner_id"):
         event.pop("private_code", None)
     enrich_event(event, viewer_id=viewer_id)
+    if event.get("visibility") == "private" and viewer_id != event.get("owner_id") and not any(p["is_self"] for p in event["participants"]):
+        return jsonify({"success": False, "error": "event not found"}), 404
     return jsonify({"success": True, "data": event}), 200
 
 @events_bp.route("/events/<int:event_id>/join", methods=["POST"])
@@ -296,11 +326,17 @@ def join_private_by_code():
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     data = flask_request.get_json(silent=True) or {}
-    code = data.get("private_code")
+    code = clean_code(data.get("private_code"))
     if not code:
         return jsonify({"success": False, "error": "private_code is required"}), 400
+    if len(recent_wrong_codes(user_id)) >= code_max_attempts():
+        return jsonify({"success": False, "error": "too many wrong codes, try again in a few minutes"}), 429
+    if not CODE_FORMAT.fullmatch(code):
+        recent_wrong_codes(user_id).append(time.time())
+        return jsonify({"success": False, "error": "invalid private code"}), 403
     status, body = read(event_records.get_event_by_code(code))
     if status == 404:
+        recent_wrong_codes(user_id).append(time.time())
         return jsonify({"success": False, "error": "invalid private code"}), 403
     if status != 200:
         return jsonify({"success": False, "error": "failed to load event"}), 502
@@ -312,9 +348,11 @@ def join_private_event(event_id):
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     data = flask_request.get_json(silent=True) or {}
-    code = data.get("private_code")
+    code = clean_code(data.get("private_code"))
     if not code:
         return jsonify({"success": False, "error": "private_code is required"}), 400
+    if len(recent_wrong_codes(user_id)) >= code_max_attempts():
+        return jsonify({"success": False, "error": "too many wrong codes, try again in a few minutes"}), 429
     status, body = read(event_records.get_event(event_id))
     if status == 404:
         return jsonify({"success": False, "error": "event not found"}), 404
@@ -322,6 +360,7 @@ def join_private_event(event_id):
         return jsonify({"success": False, "error": "failed to load event"}), 502
     event = body["data"]
     if event.get("private_code") != code:
+        recent_wrong_codes(user_id).append(time.time())
         return jsonify({"success": False, "error": "invalid private code"}), 403
     return join_private_flow(event, user_id)
 
@@ -349,6 +388,11 @@ def leave_event(event_id):
     user_id, err = current_user()
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
+    event, load_err = load_event(event_id)
+    if load_err:
+        return jsonify({"success": False, "error": load_err[0]}), load_err[1]
+    if event.get("status") == "completed":
+        return jsonify({"success": False, "error": "cannot leave a completed event"}), 409
     status, body = read(participants.remove_participant(event_id, user_id))
     if status == 404:
         return jsonify({"success": False, "error": "participant not found"}), 404

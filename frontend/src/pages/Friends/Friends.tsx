@@ -73,14 +73,9 @@ export function FriendsPage() {
     setSuccessMsg('');
 
     try {
-      const res = await userService.getUserByUsername(searchUsername.trim());
-      const found = res.data;
-      if (found.id === user.id) {
-        setError("You can't add yourself as a friend.");
-        return;
-      }
-      await socialService.sendFriendRequest(user.id, found.id);
-      setSuccessMsg(`Friend request sent to ${found.username}!`);
+      const username = searchUsername.trim();
+      await socialService.sendFriendRequest(username);
+      setSuccessMsg(`Friend request sent to ${username}!`);
       setSearchUsername('');
       await fetchFriendships();
     } catch (err: unknown) {

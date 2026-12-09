@@ -4,6 +4,15 @@ COMPOSE      := docker compose -p $(STACK_NAME) -f $(COMPOSE_FILE)
 
 .DEFAULT_GOAL := help
 
+# JWT secrets
+
+-include .env
+export JWT_SECRET REFRESH_SECRET
+
+.env: # Generate random JWT secrets on first use
+	@printf 'JWT_SECRET=%s\nREFRESH_SECRET=%s\n' "$$(openssl rand -hex 32)" "$$(openssl rand -hex 32)" > $@
+	@echo "created .env with random JWT secrets"
+
 .PHONY: help build up down restart ps logs \
         swarm-init swarm-up swarm-down swarm-ps swarm-logs
 

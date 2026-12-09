@@ -247,3 +247,35 @@ def test_trust_score_defaults_then_updates(app):
     status, loaded = call(app, feedback.get_trust_score, user_id)
     assert status == 200
     assert loaded["data"]["score"] == 3.5
+
+
+def test_create_user_rejects_username_differing_only_by_case(app):
+    create_user(app)
+    status, body = create_user(app, username="Alice", email="other@example.com")
+    assert status == 409
+    assert body["success"] is False
+
+
+def test_private_code_must_be_unique(app):
+    owner_id = create_user(app)[1]["data"]["id"]
+    status, first = create_event(app, owner_id, visibility="private", private_code="KQ7M2X")
+    assert status == 201
+    status, duplicate = create_event(app, owner_id, visibility="private", private_code="KQ7M2X")
+    assert status == 409
+    assert duplicate["success"] is False
+
+
+def test_create_feedback_requires_reviewer_to_have_attended(app):
+    alice_id = create_user(app)[1]["data"]["id"]
+    bob_id = create_user(app, "bob", "bob@example.com")[1]["data"]["id"]
+    event_id = create_event(app, alice_id)[1]["data"]["id"]
+    call(app, participants.add_participant, event_id, {"user_id": alice_id, "status": "attended"})
+    call(app, participants.add_participant, event_id, {"user_id": bob_id, "status": "rejected"})
+    status, rejected = call(app, feedback.create_feedback, {
+        "reviewer_id": bob_id,
+        "reviewee_id": alice_id,
+        "event_id": event_id,
+        "score": 1,
+    })
+    assert status == 403
+    assert rejected["success"] is False

@@ -51,12 +51,6 @@ def current_user():
             return None, ("token expired", 401)
         except jwt.InvalidTokenError as e:
             return None, (f"invalid token: {e}", 401)
-    header_uid = flask_request.headers.get("X-User-Id")
-    if header_uid:
-        try:
-            return int(header_uid), None
-        except ValueError:
-            return None, ("invalid X-User-Id header", 400)
     return None, ("authentication required", 401)
 
 def attendance_rate(user_id):
@@ -64,7 +58,8 @@ def attendance_rate(user_id):
     if status != 200:
         return None
     events = body.get("data", [])
-    relevant = [e for e in events if e.get("status") == "completed"]
+    counted_states = {"attended", "confirmed", "no_show"}
+    relevant = [e for e in events if e.get("status") == "completed" and e.get("membership") in counted_states]
     if not relevant:
         return None
     present_states = {"attended", "confirmed"}
@@ -155,11 +150,8 @@ def submit_feedback():
             "success": False,
             "error": "attendance has not been marked yet by the organizer",
         }), 409
-    reviewee_status = next(
-        (p.get("status") for p in parts if p.get("user_id") == data["reviewee_id"]),
-        None,
-    )
-    if reviewee_status != "attended":
+    reviewee = next((p for p in parts if p.get("user_id") == data["reviewee_id"]), {})
+    if reviewee.get("status") != "attended" and reviewee.get("role") != "organizer":
         return jsonify({
             "success": False,
             "error": "can only rate participants who attended the event",
@@ -177,6 +169,17 @@ def submit_feedback():
         f"feedback submitted by {reviewer_id} for {data['reviewee_id']} on event {data['event_id']} (score={data['score']})"
     )
     return jsonify({"success": True, "data": {"feedback": body["data"], "trust": recalc}}), 201
+
+@trust_bp.route("/trust-scores/feedback/given", methods=["GET"])
+def list_given_feedback():
+    reviewer_id, err = current_user()
+    if err:
+        return jsonify({"success": False, "error": err[0]}), err[1]
+    event_id = flask_request.args.get("event_id", type=int)
+    status, body = read(feedback.get_feedback_by_reviewer(reviewer_id, event_id=event_id))
+    if status != 200:
+        return jsonify({"success": False, "error": "failed to load feedback"}), status
+    return jsonify({"success": True, "data": body.get("data", [])}), 200
 
 @trust_bp.route("/trust-scores/<int:user_id>/recalculate", methods=["POST"])
 def recalculate_user_route(user_id):

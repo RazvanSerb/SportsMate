@@ -101,3 +101,53 @@ def test_method_not_allowed_returns_json_405(client):
     resp = client.get("/trust-scores/feedback")
     assert resp.status_code == 405
     assert resp.get_json()["success"] is False
+
+
+def test_blocked_when_reviewer_did_not_attend(client, auth_headers):
+    event_id = seed_event(client, {1: "rejected", 2: "attended"})
+    resp = client.post(
+        "/trust-scores/feedback",
+        json={"reviewee_id": 2, "event_id": event_id, "score": 1},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 403
+
+
+def test_organizer_can_be_rated_without_an_attendance_mark(client, auth_headers):
+    event_id = seed_event(client, {1: "attended", 2: "confirmed"})
+    with client.application.app_context():
+        db.session.get(EventParticipant, (event_id, 2)).role = "organizer"
+        db.session.commit()
+    resp = client.post(
+        "/trust-scores/feedback",
+        json={"reviewee_id": 2, "event_id": event_id, "score": 4},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+
+
+def test_given_feedback_requires_auth(client):
+    assert client.get("/trust-scores/feedback/given").status_code == 401
+
+
+def test_given_feedback_is_always_the_callers_own(client, auth_headers, make_token):
+    event_id = seed_event(client, {1: "attended", 2: "attended"})
+    client.post(
+        "/trust-scores/feedback",
+        json={"reviewee_id": 2, "event_id": event_id, "score": 4},
+        headers=auth_headers,
+    )
+    resp = client.get(f"/trust-scores/feedback/given?event_id={event_id}", headers=auth_headers)
+    assert resp.status_code == 200
+    assert [row["reviewee_id"] for row in resp.get_json()["data"]] == [2]
+    other = {"Authorization": f"Bearer {make_token(uid=2)}"}
+    resp = client.get("/trust-scores/feedback/given", headers=other)
+    assert resp.get_json()["data"] == []
+
+
+def test_rejected_or_waitlisted_events_do_not_count_as_absences(client):
+    seed_event(client, {2: "rejected", 3: "no_show"})
+    resp = client.post("/trust-scores/2/recalculate")
+    assert resp.get_json()["data"]["score"] == 5.0
+    resp = client.post("/trust-scores/3/recalculate")
+    assert resp.get_json()["data"]["score"] == 3.4

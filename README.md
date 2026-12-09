@@ -13,12 +13,11 @@ Those five programs are now one container, built from `services/`. Kong is uncha
 | `/api/auth` | `auth_service.py` |
 | `/api/events` | `event_service.py` |
 | `/api/trust-scores` | `trust_service.py` |
-| `/api/friendships`, `/api/messages` | `social_service.py` |
-| `/api/io` (`/users`) | `data/users.py` |
+| `/api/friendships`, `/api/messages`, `/api/users` | `social_service.py` |
 
 Behind those routes there is no second request. A blueprint calls a function in `services/data/`. That package is the old io-service: the same tables and the same checks, as ordinary functions instead of a separate server. `register` calls `users.create_user(...)`. Creating an event calls `events.create_event(...)`. The SQL stays in `services/data/` and is not copied into the routes.
 
-`users` is the one database module that is also a blueprint, because Kong still reaches `/api/io/users` over HTTP. Events, participants, friendships, messages and feedback are only called from the other blueprints.
+No database module is a blueprint. Users, events, participants, friendships, messages and feedback are only called from the other blueprints, which check who is asking: `/api/users` shows a profile only to the user and their friends.
 
 ### Project Structure
 
@@ -40,7 +39,7 @@ idp-sportsmate/
 | Service            | URL                     | Description           |
 |--------------------|-------------------------|-----------------------|
 | **Kong Gateway**   | `http://localhost:8000` | API Gateway (proxy)   |
-| **Kong Admin**     | `http://localhost:8001` | Kong admin API        |
+| **Kong Admin**     | not published           | Kong admin API (inside the kong container only) |
 | **PostgreSQL**     | `http://localhost:5432` | Database (internal)   |
 | **Adminer**        | `http://localhost:8080` | Database web UI       |
 | **Loki**           | `http://localhost:3100` | Log aggregation       |
@@ -48,3 +47,10 @@ idp-sportsmate/
 | **Portainer**      | `http://localhost:9000` | Docker management UI  |
 | **Monolith**       | `http://localhost:5000` | Auth, events, trust, social, data access |
 | **Frontend**       | `http://localhost:80`   | Web UI (nginx)        |
+
+### Secrets
+
+The JWT signing secrets are not stored in the repository. `make up` / `make swarm-up`
+create a git-ignored `.env` with random `JWT_SECRET` and `REFRESH_SECRET` values on
+first use, and Kong and the monolith read them from there. Without `make`, export both
+variables before running `docker compose` or `docker stack deploy`.

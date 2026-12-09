@@ -1,9 +1,7 @@
-from flask import Blueprint, jsonify, request
+from flask import jsonify
 from sqlalchemy import func
 
 from database import db, User
-
-users_bp = Blueprint("users", __name__)
 
 
 def create_user(data):
@@ -14,7 +12,7 @@ def create_user(data):
     pass_hash = data.get("pass_hash")
     if not username or not email or not pass_hash:
         return jsonify({"success": False, "error": "username, email and pass_hash are required"}), 400
-    if User.query.filter_by(username=username).first():
+    if User.query.filter(func.lower(User.username) == username.lower()).first():
         return jsonify({"success": False, "error": "username already exists"}), 409
     if User.query.filter_by(email=email).first():
         return jsonify({"success": False, "error": "email already exists"}), 409
@@ -42,7 +40,7 @@ def update_user(user_id, data):
     if not data:
         return jsonify({"success": False, "error": "request body must be JSON"}), 400
     if "username" in data:
-        existing = User.query.filter_by(username=data["username"]).first()
+        existing = User.query.filter(func.lower(User.username) == data["username"].lower()).first()
         if existing and existing.id != user_id:
             return jsonify({"success": False, "error": "username already exists"}), 409
         user.username = data["username"]
@@ -77,28 +75,3 @@ def get_user_by_username(username):
     data = user.to_dict()
     data["pass_hash"] = user.pass_hash
     return jsonify({"success": True, "data": data}), 200
-
-
-@users_bp.route("/users", methods=["POST"])
-def create_user_route():
-    return create_user(request.get_json(silent=True))
-
-
-@users_bp.route("/users/<int:user_id>", methods=["GET"])
-def get_user_route(user_id):
-    return get_user(user_id)
-
-
-@users_bp.route("/users/<int:user_id>", methods=["PUT"])
-def update_user_route(user_id):
-    return update_user(user_id, request.get_json(silent=True))
-
-
-@users_bp.route("/users/<int:user_id>", methods=["DELETE"])
-def delete_user_route(user_id):
-    return delete_user(user_id)
-
-
-@users_bp.route("/users/by-username/<string:username>", methods=["GET"])
-def get_user_by_username_route(username):
-    return get_user_by_username(username)

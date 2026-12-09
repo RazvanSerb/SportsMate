@@ -13,7 +13,6 @@ from auth_service import auth_bp
 from event_service import events_bp
 from social_service import social_bp
 from trust_service import trust_bp
-from data.users import users_bp
 
 def create_app():
     app = Flask(__name__)
@@ -51,7 +50,7 @@ def create_app():
             "poolclass": StaticPool,
         }
 
-    app.config["JWT_SECRET"] = os.environ.get("JWT_SECRET", "jwt_sportsmate_secret")
+    app.config["JWT_SECRET"] = os.environ["JWT_SECRET"]
     app.config["JWT_EXP_MINUTES"] = int(os.environ.get("JWT_EXP", "60"))
     app.config["REFRESH_SECRET"] = os.environ.get(
         "REFRESH_SECRET", app.config["JWT_SECRET"] + "_refresh"
@@ -63,6 +62,8 @@ def create_app():
     app.config["TRUST_FEEDBACK_WEIGHT"] = float(os.environ.get("TRUST_FEEDBACK_WEIGHT", "0.6"))
     app.config["TRUST_LOW_THRESHOLD"] = float(os.environ.get("TRUST_LOW_THRESHOLD", "3.0"))
     app.config["MESSAGE_MAX_CHARS"] = int(os.environ.get("MESSAGE_MAX_CHARS", "1000"))
+    app.config["PRIVATE_CODE_MAX_ATTEMPTS"] = int(os.environ.get("PRIVATE_CODE_MAX_ATTEMPTS", "5"))
+    app.config["PRIVATE_CODE_WINDOW_SECONDS"] = int(os.environ.get("PRIVATE_CODE_WINDOW_SECONDS", "600"))
 
     db.init_app(app)
     migrate.init_app(app, db)
@@ -71,7 +72,6 @@ def create_app():
     app.register_blueprint(events_bp)
     app.register_blueprint(trust_bp)
     app.register_blueprint(social_bp)
-    app.register_blueprint(users_bp)
 
     @app.errorhandler(404)
     def not_found(e):

@@ -67,10 +67,12 @@ export function FeedbackPage() {
 
       // Fetch usernames for all non-self participants so the UI can show real names
       const names: Record<number, string> = {};
+      const ownerId = eventRes.data.owner_id;
       for (const p of parts) {
         if (p.user_id === user.id) continue;
+        if (!p.is_friend && ownerId !== user.id && p.user_id !== ownerId) continue;
         try {
-          const u = await userService.getUser(p.user_id);
+          const u = await userService.getUser(p.user_id, eventId);
           names[p.user_id] = u.data.username;
         } catch {
           // best-effort: ignore individual lookup failures

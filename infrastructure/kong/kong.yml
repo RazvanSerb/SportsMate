@@ -17,7 +17,6 @@ plugins:
         - Accept
         - Authorization
         - Content-Type
-        - X-User-Id
       exposed_headers:
         - Authorization
       credentials: false
@@ -29,7 +28,8 @@ consumers:
     jwt_secrets:
       - key: "sportsmate-auth"
         algorithm: "HS256"
-        secret: "jwt_sportsmate_secret"
+        # Filled in from the JWT_SECRET environment variable (see docker-compose.yml).
+        secret: "${JWT_SECRET}"
 
 services:
   - name: status-service
@@ -110,13 +110,14 @@ services:
           key_claim_name: "iss"
           claims_to_verify:
             - exp
-  # IO Service (JWT-protected) – user lookups
-  - name: io-service
-    url: http://monolith:5000
+  # Social Service (JWT-protected) - user profiles. The data functions have no
+  # authorization of their own, so they are not routed from the gateway.
+  - name: social-service-users
+    url: http://monolith:5000/users
     routes:
-      - name: io-routes
+      - name: social-users-routes
         paths:
-          - /api/io
+          - /api/users
         strip_path: true
     plugins:
       - name: jwt

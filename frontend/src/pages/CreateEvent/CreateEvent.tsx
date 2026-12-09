@@ -42,8 +42,13 @@ export function CreateEventPage() {
   const [isPrivate, setIsPrivate] = useState(false);
   const [privateCode, setPrivateCode] = useState('');
 
+  // 6 characters, without look-alikes such as 0/O and 1/I.
   const generateCode = useCallback(
-    () => Math.floor(100000 + Math.random() * 900000).toString(),
+    () =>
+      Array.from(
+        crypto.getRandomValues(new Uint8Array(6)),
+        (b) => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]
+      ).join(''),
     []
   );
 

@@ -26,6 +26,8 @@ def create_feedback(data):
     reviewee_participated = db.session.get(EventParticipant, (data["event_id"], data["reviewee_id"]))
     if not reviewer_participated or not reviewee_participated:
         return jsonify({"success": False, "error": "both users must have participated in the same event"}), 403
+    if reviewer_participated.status != "attended" and reviewer_participated.role != "organizer":
+        return jsonify({"success": False, "error": "only participants who attended the event can rate"}), 403
     existing = Feedback.query.filter_by(
         reviewer_id=data["reviewer_id"],
         reviewee_id=data["reviewee_id"],
