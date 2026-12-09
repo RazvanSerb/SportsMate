@@ -147,3 +147,109 @@ def test_wrong_codes_are_throttled_per_user(client, auth_headers, make_token, mo
     other = {"Authorization": f"Bearer {make_token(uid=2)}"}
     resp = client.post("/events/join-private", json={"private_code": "AAAAAA"}, headers=other)
     assert resp.status_code == 403
+
+
+def _fake_event_io(statuses, event_status="open"):
+    event = {
+        "id": 7, "owner_id": 1, "visibility": "public", "status": event_status,
+        "start_time": "2099-01-01T10:00:00+00:00", "end_time": "2099-01-01T12:00:00+00:00",
+    }
+
+    def fake_get(url, timeout=None, **kw):
+        if url.endswith("/participants"):
+            return _FakeResp(200, {"data": [{"user_id": uid, "status": s} for uid, s in statuses.items()]})
+        if "/users/" in url:
+            return _FakeResp(200, {"data": []})
+        return _FakeResp(200, {"data": event})
+
+    def fake_write(url, json=None, timeout=None, **kw):
+        uid = json.get("user_id") or int(url.rsplit("/", 1)[1])
+        statuses[uid] = json["status"]
+        return _FakeResp(200, {"data": {"user_id": uid, **json}})
+
+    return fake_get, fake_write
+
+
+def test_only_pending_participants_can_be_approved_or_rejected(client, auth_headers, monkeypatch):
+    statuses = {2: "confirmed", 3: "pending"}
+    fake_get, fake_write = _fake_event_io(statuses)
+    monkeypatch.setattr(app_module.requests, "get", fake_get)
+    monkeypatch.setattr(app_module.requests, "patch", fake_write)
+    resp = client.post("/events/7/reject/2", headers=auth_headers)
+    assert resp.status_code == 409
+    assert resp.get_json()["error"] == "cannot change participant status from 'confirmed' to 'rejected'"
+    assert client.post("/events/7/approve/2", headers=auth_headers).status_code == 409
+    assert client.post("/events/7/approve/9", headers=auth_headers).status_code == 404
+    assert client.post("/events/7/reject/3", headers=auth_headers).status_code == 200
+    assert statuses == {2: "confirmed", 3: "rejected"}
+
+
+def test_attendance_skips_participants_with_invalid_transition(client, auth_headers, monkeypatch):
+    statuses = {2: "confirmed", 3: "pending"}
+    fake_get, fake_write = _fake_event_io(statuses)
+    monkeypatch.setattr(app_module.requests, "get", fake_get)
+    monkeypatch.setattr(app_module.requests, "patch", fake_write)
+    resp = client.post("/events/7/attendance", json={"attendance": {"2": True, "3": True}}, headers=auth_headers)
+    assert resp.status_code == 207
+    assert statuses == {2: "attended", 3: "pending"}
+
+
+def test_event_with_unknown_status_cannot_be_completed(client, auth_headers, monkeypatch):
+    fake_get, _ = _fake_event_io({}, event_status="cancelled")
+    monkeypatch.setattr(app_module.requests, "get", fake_get)
+    assert client.post("/events/7/complete", headers=auth_headers).status_code == 409
+
+
+def test_join_stays_pending_when_trust_service_is_unavailable(client, make_token, monkeypatch):
+    statuses = {}
+    fake_event_get, fake_write = _fake_event_io(statuses)
+
+    def fake_get(url, timeout=None, **kw):
+        if "/trust-scores/" in url:
+            raise app_module.requests.ConnectionError("down")
+        return fake_event_get(url)
+
+    monkeypatch.setattr(app_module.requests, "get", fake_get)
+    monkeypatch.setattr(app_module.requests, "post", fake_write)
+    resp = client.post("/events/7/join", headers={"Authorization": f"Bearer {make_token(uid=2)}"})
+    assert resp.status_code == 202
+    assert resp.get_json()["data"]["trust_score"] is None
+    assert statuses == {2: "pending"}
+
+
+def test_naive_event_times_are_treated_as_utc(client, auth_headers, monkeypatch):
+    existing = {
+        "id": 1, "status": "open", "membership": "owner",
+        "start_time": "2099-01-01T10:00:00+00:00", "end_time": "2099-01-01T12:00:00+00:00",
+    }
+    monkeypatch.setattr(
+        app_module.requests, "get",
+        lambda url, timeout=None, **kw: _FakeResp(200, {"data": [existing]}),
+    )
+    monkeypatch.setattr(
+        app_module.requests, "post",
+        lambda url, json=None, timeout=None, **kw: _FakeResp(201, {"data": {"id": 2}}),
+    )
+    event = {"sport": "Tennis", "location": "Court", "max_players": 4}
+    resp = client.post(
+        "/events",
+        json={**event, "start_time": "2099-02-01T10:00:00", "end_time": "2099-02-01T12:00:00"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+    resp = client.post(
+        "/events",
+        json={**event, "start_time": "2099-01-01T11:00:00", "end_time": "2099-01-01T13:00:00"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 409
+
+
+def test_list_events_reports_invalid_filters(client, auth_headers, monkeypatch):
+    monkeypatch.setattr(
+        app_module.requests, "get",
+        lambda url, timeout=None, **kw: _FakeResp(400, {"success": False, "error": "invalid 'from' datetime"}),
+    )
+    resp = client.get("/events?from=yesterday", headers=auth_headers)
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "invalid 'from' datetime"

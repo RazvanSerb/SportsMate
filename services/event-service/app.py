@@ -343,6 +343,8 @@ def create_app(repository=None):
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
         body = resp.json() if resp.content else {"data": []}
+        if resp.status_code != 200:
+            return jsonify({"success": False, "error": body.get("error", "failed to load events")}), resp.status_code
         now_dt = datetime.now(timezone.utc)
         events = []
         for ev in body.get("data", []):
