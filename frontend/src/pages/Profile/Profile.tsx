@@ -141,11 +141,12 @@ export function ProfilePage() {
     );
   }
 
-  if (!profile) {
+  // Without created_at only the name was returned (not a friend yet).
+  if (!profile || !profile.created_at) {
     return (
       <div className={styles.page}>
         <div className={styles.container}>
-          <div className={styles.loading}>User not found.</div>
+          <div className={styles.loading}>Profile not available. You can only view your friends' profiles.</div>
         </div>
       </div>
     );

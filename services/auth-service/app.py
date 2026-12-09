@@ -12,7 +12,7 @@ def create_app():
 
     service_name = os.environ.get("SERVICE_NAME", "auth-service")
     io_base_url = os.environ.get("IO_BASE_URL", "http://io-service:5000")
-    jwt_secret = os.environ.get("JWT_SECRET", "jwt_sportsmate_secret")
+    jwt_secret = os.environ["JWT_SECRET"]
     jwt_exp_minutes = int(os.environ.get("JWT_EXP", "60"))
     refresh_secret = os.environ.get("REFRESH_SECRET", jwt_secret + "_refresh")
     refresh_exp_days = int(os.environ.get("REFRESH_EXP", "7"))

@@ -70,3 +70,80 @@ def test_method_not_allowed_returns_json_405(client):
     resp = client.delete("/events")
     assert resp.status_code == 405
     assert resp.get_json()["success"] is False
+
+
+def _fake_io(url, timeout=None, **kw):
+    if url.endswith("/participants"):
+        return _FakeResp(200, {"data": [{"user_id": 7, "status": "confirmed"}]})
+    if "/friendships/" in url:
+        return _FakeResp(200, {"data": []})
+    return _FakeResp(200, {"data": {
+        "id": 5, "owner_id": 9, "visibility": "private", "status": "open", "private_code": "123456",
+    }})
+
+
+def test_user_id_header_is_not_authentication(client):
+    resp = client.get("/events?mine=true", headers={"X-User-Id": "1"})
+    assert resp.status_code == 401
+
+
+def test_private_event_hidden_from_non_members(client, auth_headers, monkeypatch):
+    monkeypatch.setattr(app_module.requests, "get", _fake_io)
+    assert client.get("/events/5", headers=auth_headers).status_code == 404
+
+
+def test_private_event_visible_to_member_without_code(client, make_token, monkeypatch):
+    monkeypatch.setattr(app_module.requests, "get", _fake_io)
+    resp = client.get("/events/5", headers={"Authorization": f"Bearer {make_token(uid=7)}"})
+    assert resp.status_code == 200
+    assert "private_code" not in resp.get_json()["data"]
+
+
+def test_private_event_cannot_be_joined_without_code(client, auth_headers, monkeypatch):
+    monkeypatch.setattr(app_module.requests, "get", _fake_io)
+    assert client.post("/events/5/join", headers=auth_headers).status_code == 403
+
+
+def test_events_of_a_non_friend_are_forbidden(client, auth_headers, monkeypatch):
+    monkeypatch.setattr(app_module.requests, "get", _fake_io)
+    assert client.get("/events?mine=true&user_id=2", headers=auth_headers).status_code == 403
+
+
+def test_private_event_requires_a_strong_code(client, auth_headers):
+    event = {
+        "sport": "Tennis", "location": "Court 1", "max_players": 4, "visibility": "private",
+        "start_time": "2099-01-01T10:00:00+00:00", "end_time": "2099-01-01T11:00:00+00:00",
+    }
+    for weak in ("12", "12 34", "../../5"):
+        resp = client.post("/events", json={**event, "private_code": weak}, headers=auth_headers)
+        assert resp.status_code == 400
+
+
+def test_code_that_is_not_letters_and_digits_never_reaches_io(client, auth_headers, monkeypatch):
+    state = {"calls": 0}
+
+    def fake_get(url, timeout=None, **kw):
+        state["calls"] += 1
+        return _fake_io(url)
+
+    monkeypatch.setattr(app_module.requests, "get", fake_get)
+    resp = client.post("/events/join-private", json={"private_code": "../5"}, headers=auth_headers)
+    assert resp.status_code == 403
+    assert state["calls"] == 0
+
+
+def test_wrong_codes_are_throttled_per_user(client, auth_headers, make_token, monkeypatch):
+    monkeypatch.setattr(
+        app_module.requests, "get",
+        lambda url, timeout=None, **kw: _FakeResp(404, {"error": "event not found"}),
+    )
+    for _ in range(5):
+        resp = client.post("/events/join-private", json={"private_code": "AAAAAA"}, headers=auth_headers)
+        assert resp.status_code == 403
+    resp = client.post("/events/join-private", json={"private_code": "AAAAAA"}, headers=auth_headers)
+    assert resp.status_code == 429
+    resp = client.post("/events/5/join-private", json={"private_code": "AAAAAA"}, headers=auth_headers)
+    assert resp.status_code == 429
+    other = {"Authorization": f"Bearer {make_token(uid=2)}"}
+    resp = client.post("/events/join-private", json={"private_code": "AAAAAA"}, headers=other)
+    assert resp.status_code == 403

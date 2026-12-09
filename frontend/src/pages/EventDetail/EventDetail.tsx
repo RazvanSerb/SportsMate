@@ -43,10 +43,11 @@ export function EventDetailPage() {
   const eventId = Number(id);
   const isOwner = event?.owner_id === user?.id;
   const myParticipation = participants.find((p) => p.user_id === user?.id);
-  const isJoined = myParticipation?.status === 'confirmed';
+  const isJoined =
+    myParticipation?.status === 'confirmed' || myParticipation?.status === 'attended';
   const isPending = myParticipation?.status === 'pending';
   const confirmedCount = participants.filter(
-    (p) => p.status === 'confirmed'
+    (p) => p.status === 'confirmed' || p.status === 'attended'
   ).length;
   const isFull = event ? confirmedCount >= event.max_players : false;
 
@@ -71,10 +72,15 @@ export function EventDetailPage() {
       setTrustScores(scores);
 
       const names: Record<number, string> = {};
+      const ownerId = eventRes.data.owner_id;
+      const amParticipant = parts.some((q) => q.is_self);
       for (const p of parts) {
         if (p.is_self) continue;
+        // Names are visible to friends, and between the organizer and participants.
+        const viaEvent = ownerId === user?.id || (amParticipant && p.user_id === ownerId);
+        if (!p.is_friend && !viaEvent) continue;
         try {
-          const u = await userService.getUser(p.user_id);
+          const u = await userService.getUser(p.user_id, eventId);
           names[p.user_id] = u.data.username;
         } catch {
           /* ignore */
@@ -436,6 +442,9 @@ export function EventDetailPage() {
                         {usernames[p.user_id] || `User #${p.user_id}`}
                       </Link>
                     )}
+                    {p.user_id === event.owner_id && (
+                      <span className={styles.friendBadge}>Organizer</span>
+                    )}
                     {p.is_friend && (
                       <span className={styles.friendBadge}>Friend</span>
                     )}
@@ -502,6 +511,7 @@ export function EventDetailPage() {
           <EventChat
             eventId={event.id}
             isParticipant={isJoined || isOwner}
+            usernames={usernames}
           />
         )}
       </div>

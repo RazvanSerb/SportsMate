@@ -4,6 +4,7 @@ import json
 import requests
 import jwt
 from datetime import datetime, timezone
+from urllib.parse import quote
 from flask import Flask, jsonify, request as flask_request
 
 
@@ -12,7 +13,7 @@ def create_app():
 
     service_name = os.environ.get("SERVICE_NAME", "social-service")
     io_base_url = os.environ.get("IO_BASE_URL", "http://io-service:5000")
-    jwt_secret = os.environ.get("JWT_SECRET", "jwt_sportsmate_secret")
+    jwt_secret = os.environ["JWT_SECRET"]
     request_timeout = int(os.environ.get("HTTP_TIMEOUT", "10"))
     message_max_chars = int(os.environ.get("MESSAGE_MAX_CHARS", "1000"))
 
@@ -52,12 +53,6 @@ def create_app():
                 return None, ("token expired", 401)
             except jwt.InvalidTokenError as e:
                 return None, (f"invalid token: {e}", 401)
-        header_uid = flask_request.headers.get("X-User-Id")
-        if header_uid:
-            try:
-                return int(header_uid), None
-            except ValueError:
-                return None, ("invalid X-User-Id header", 400)
         return None, ("authentication required", 401)
 
     def _io_get(path, **kwargs):
@@ -69,8 +64,32 @@ def create_app():
     def _io_patch(path, **kwargs):
         return requests.patch(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
 
+    def _io_put(path, **kwargs):
+        return requests.put(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
+
     def _io_delete(path, **kwargs):
         return requests.delete(f"{io_base_url}{path}", timeout=request_timeout, **kwargs)
+
+    def _relation(viewer_id, target_uid):
+        if viewer_id == target_uid:
+            return "self"
+        resp = _io_get(f"/friendships/{viewer_id}")
+        friendships = resp.json().get("data", []) if resp.status_code == 200 else []
+        return next(
+            (f["status"] for f in friendships if target_uid in (f["requester_id"], f["addressee_id"])),
+            None,
+        )
+
+    def _organizer_and_participant(viewer_id, target_uid, event_id):
+        if not event_id:
+            return False
+        ev_resp = _io_get(f"/events/{event_id}")
+        p_resp = _io_get(f"/events/{event_id}/participants")
+        if ev_resp.status_code != 200 or p_resp.status_code != 200:
+            return False
+        owner_id = ev_resp.json()["data"]["owner_id"]
+        members = {p["user_id"] for p in p_resp.json().get("data", [])}
+        return (viewer_id == owner_id and target_uid in members) or (target_uid == owner_id and viewer_id in members)
 
     def _can_access_channel(user_id, event_id):
         try:
@@ -92,7 +111,7 @@ def create_app():
             return False, ("failed to load participants", 502)
         members = {p["user_id"]: p["status"] for p in p_resp.json().get("data", [])}
         status = members.get(user_id)
-        if status in ("confirmed", "pending", "attended"):
+        if status in ("confirmed", "attended"):
             return True, None
         return False, ("not a member of this channel", 403)
 
@@ -102,12 +121,14 @@ def create_app():
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
         data = flask_request.get_json(silent=True) or {}
-        addressee_id = data.get("addressee_id")
-        if not isinstance(addressee_id, int):
-            return jsonify({"success": False, "error": "addressee_id is required"}), 400
-        if addressee_id == user_id:
-            return jsonify({"success": False, "error": "cannot send friend request to yourself"}), 400
+        username = data.get("username")
+        if not isinstance(username, str) or not username.strip():
+            return jsonify({"success": False, "error": "username is required"}), 400
         try:
+            lookup = _io_get(f"/users/by-username/{quote(username.strip(), safe='')}")
+            if lookup.status_code != 200:
+                return jsonify({"success": False, "error": "user not found"}), 404
+            addressee_id = lookup.json()["data"]["id"]
             resp = _io_post(
                 "/friendships",
                 json={"requester_id": user_id, "addressee_id": addressee_id, "status": "pending"},
@@ -190,7 +211,7 @@ def create_app():
         user_id, err = _current_user()
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
-        target_uid = flask_request.args.get("user_id", type=int) or user_id
+        target_uid = user_id
         status_filter = flask_request.args.get("status")
         try:
             resp = _io_get(f"/friendships/{target_uid}")
@@ -237,6 +258,67 @@ def create_app():
             return jsonify({"success": False, "error": body.get("error", "failed to delete friendship")}), resp.status_code
         app.logger.info(f"user {user_id} removed friendship {friendship_id}")
         return jsonify({"success": True, "data": body["data"]}), 200
+
+    @app.route("/users/<int:target_uid>", methods=["GET"])
+    def get_user(target_uid):
+        user_id, err = _current_user()
+        if err:
+            return jsonify({"success": False, "error": err[0]}), err[1]
+        try:
+            relation = _relation(user_id, target_uid)
+            name_only = relation == "pending"
+            if relation not in ("self", "accepted", "pending"):
+                name_only = _organizer_and_participant(user_id, target_uid, flask_request.args.get("event_id", type=int))
+                if not name_only:
+                    return jsonify({"success": False, "error": "you can only view your friends' profiles"}), 403
+            resp = _io_get(f"/users/{target_uid}")
+        except requests.RequestException as e:
+            app.logger.error(f"io-service unreachable: {e}")
+            return jsonify({"success": False, "error": "io-service unreachable"}), 503
+        if resp.status_code != 200:
+            return jsonify({"success": False, "error": "user not found"}), 404
+        profile = resp.json()["data"]
+        if name_only:
+            profile = {"id": profile["id"], "username": profile["username"]}
+        elif relation != "self":
+            profile.pop("email", None)
+        return jsonify({"success": True, "data": profile}), 200
+
+    @app.route("/users/<int:target_uid>", methods=["PUT"])
+    def update_user(target_uid):
+        user_id, err = _current_user()
+        if err:
+            return jsonify({"success": False, "error": err[0]}), err[1]
+        if target_uid != user_id:
+            return jsonify({"success": False, "error": "you can only edit your own profile"}), 403
+        data = flask_request.get_json(silent=True) or {}
+        changes = {k: data[k] for k in ("username", "favourite_sport", "avatar_url") if k in data}
+        try:
+            resp = _io_put(f"/users/{user_id}", json=changes)
+        except requests.RequestException as e:
+            app.logger.error(f"io-service unreachable: {e}")
+            return jsonify({"success": False, "error": "io-service unreachable"}), 503
+        body = resp.json() if resp.content else {}
+        if resp.status_code != 200:
+            return jsonify({"success": False, "error": body.get("error", "failed to update profile")}), resp.status_code
+        app.logger.info(f"user {user_id} updated their profile")
+        return jsonify({"success": True, "data": body["data"]}), 200
+
+    @app.route("/users/<int:target_uid>/feedback", methods=["GET"])
+    def get_user_feedback(target_uid):
+        user_id, err = _current_user()
+        if err:
+            return jsonify({"success": False, "error": err[0]}), err[1]
+        try:
+            if _relation(user_id, target_uid) not in ("self", "accepted"):
+                return jsonify({"success": False, "error": "you can only view your friends' profiles"}), 403
+            resp = _io_get(f"/feedback/{target_uid}")
+        except requests.RequestException as e:
+            app.logger.error(f"io-service unreachable: {e}")
+            return jsonify({"success": False, "error": "io-service unreachable"}), 503
+        if resp.status_code != 200:
+            return jsonify({"success": False, "error": "failed to load feedback"}), resp.status_code
+        return jsonify({"success": True, "data": resp.json().get("data", [])}), 200
 
     @app.route("/messages", methods=["POST"])
     def post_message():

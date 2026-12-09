@@ -71,3 +71,37 @@ def test_method_not_allowed_returns_json_405(client):
     resp = client.get("/users")
     assert resp.status_code == 405
     assert resp.get_json()["success"] is False
+
+
+def test_create_user_rejects_username_differing_only_by_case(client):
+    _create(client)
+    resp = _create(client, username="Alice", email="other@example.com")
+    assert resp.status_code == 409
+
+
+def test_feedback_requires_reviewer_to_have_attended(client):
+    alice = _create(client).get_json()["data"]["id"]
+    bob = _create(client, username="bob", email="bob@example.com").get_json()["data"]["id"]
+    event = client.post("/events", json={
+        "owner_id": alice, "sport": "Tennis", "location": "Court 1", "max_players": 4,
+        "start_time": "2030-01-01T10:00:00", "end_time": "2030-01-01T11:00:00",
+    }).get_json()["data"]["id"]
+    client.post(f"/events/{event}/participants", json={"user_id": alice, "status": "attended"})
+    client.post(f"/events/{event}/participants", json={"user_id": bob, "status": "rejected"})
+    rating = {"event_id": event, "score": 1}
+    resp = client.post("/feedback", json={**rating, "reviewer_id": bob, "reviewee_id": alice})
+    assert resp.status_code == 403
+    resp = client.post("/feedback", json={**rating, "reviewer_id": alice, "reviewee_id": bob})
+    assert resp.status_code == 201
+
+
+def test_private_code_must_be_unique(client):
+    owner = _create(client).get_json()["data"]["id"]
+    event = {
+        "owner_id": owner, "sport": "Tennis", "location": "Court 1", "max_players": 4,
+        "start_time": "2030-01-01T10:00:00", "end_time": "2030-01-01T11:00:00",
+        "visibility": "private", "private_code": "KQ7M2X",
+    }
+    assert client.post("/events", json=event).status_code == 201
+    assert client.post("/events", json=event).status_code == 409
+    assert client.post("/events", json={**event, "private_code": "KQ7M2Y"}).status_code == 201

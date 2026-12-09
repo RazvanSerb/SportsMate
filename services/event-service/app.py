@@ -2,6 +2,8 @@ import os
 import logging
 import json
 import hashlib
+import re
+import time
 import requests
 import jwt
 from datetime import datetime, timezone
@@ -15,10 +17,14 @@ def create_app():
     io_base_url = os.environ.get("IO_BASE_URL", "http://io-service:5000")
     trust_base_url = os.environ.get("TRUST_BASE_URL", "http://trust-service:5000")
     social_base_url = os.environ.get("SOCIAL_BASE_URL", "http://social-service:5000")
-    jwt_secret = os.environ.get("JWT_SECRET", "jwt_sportsmate_secret")
+    jwt_secret = os.environ["JWT_SECRET"]
     trust_threshold = float(os.environ.get("TRUST_THRESHOLD", "3.0"))
     trust_default_score = float(os.environ.get("TRUST_DEFAULT_SCORE", "5.0"))
     request_timeout = int(os.environ.get("HTTP_TIMEOUT", "10"))
+    code_format = re.compile(r"[A-Z0-9]{6,32}")
+    code_max_attempts = int(os.environ.get("PRIVATE_CODE_MAX_ATTEMPTS", "5"))
+    code_window = int(os.environ.get("PRIVATE_CODE_WINDOW_SECONDS", "600"))
+    wrong_codes = {}
 
     # Configure structured JSON logging
     class JSONFormatter(logging.Formatter):
@@ -45,6 +51,14 @@ def create_app():
             return None
         return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
+    def _clean_code(code):
+        return code.strip().upper() if isinstance(code, str) else ""
+
+    def _recent_wrong_codes(user_id):
+        cutoff = time.time() - code_window
+        wrong_codes[user_id] = [t for t in wrong_codes.get(user_id, []) if t > cutoff]
+        return wrong_codes[user_id]
+
     def _current_user():
         auth_header = flask_request.headers.get("Authorization", "")
         if auth_header.startswith("Bearer "):
@@ -61,12 +75,6 @@ def create_app():
                 return None, ("token expired", 401)
             except jwt.InvalidTokenError as e:
                 return None, (f"invalid token: {e}", 401)
-        header_uid = flask_request.headers.get("X-User-Id")
-        if header_uid:
-            try:
-                return int(header_uid), None
-            except ValueError:
-                return None, ("invalid X-User-Id header", 400)
         return None, ("authentication required", 401)
 
     def _io_get(path, **kwargs):
@@ -163,6 +171,8 @@ def create_app():
         if ev_resp.status_code != 200:
             return jsonify({"success": False, "error": "failed to load event"}), 502
         event = ev_resp.json()["data"]
+        if event.get("visibility") == "private":
+            return jsonify({"success": False, "error": "private events can only be joined with their code"}), 403
         if event.get("status") != "open":
             return jsonify({"success": False, "error": "event is not open for joining"}), 409
         if event["owner_id"] == user_id:
@@ -220,9 +230,9 @@ def create_app():
         visibility = data.get("visibility", "public")
         if visibility not in ("public", "private"):
             return jsonify({"success": False, "error": "visibility must be public or private"}), 400
-        private_code = data.get("private_code")
-        if visibility == "private" and not private_code:
-            return jsonify({"success": False, "error": "private events require private_code"}), 400
+        private_code = _clean_code(data.get("private_code"))
+        if visibility == "private" and not code_format.fullmatch(private_code):
+            return jsonify({"success": False, "error": "private events require a private_code of at least 6 letters or digits"}), 400
         if _user_has_overlap(user_id, {"start_time": data["start_time"], "end_time": data["end_time"]}):
             return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
         payload = {
@@ -283,13 +293,22 @@ def create_app():
             user_id, err = _current_user()
             if err:
                 return jsonify({"success": False, "error": err[0]}), err[1]
+            target_uid = flask_request.args.get("user_id", type=int) or user_id
+            if target_uid != user_id and target_uid not in _viewer_friend_ids(user_id):
+                return jsonify({"success": False, "error": "you can only view your friends' events"}), 403
             try:
-                resp = _io_get(f"/users/{user_id}/events")
+                resp = _io_get(f"/users/{target_uid}/events")
             except requests.RequestException as e:
                 app.logger.error(f"io-service unreachable: {e}")
                 return jsonify({"success": False, "error": "io-service unreachable"}), 503
             body = resp.json() if resp.content else {"data": []}
-            return jsonify({"success": True, "data": body.get("data", [])}), resp.status_code
+            events = body.get("data", [])
+            if target_uid != user_id:
+                events = [
+                    {k: v for k, v in ev.items() if k != "private_code"}
+                    for ev in events if ev.get("visibility") != "private"
+                ]
+            return jsonify({"success": True, "data": events}), resp.status_code
         try:
             resp = _io_get("/events", params=params)
         except requests.RequestException as e:
@@ -326,6 +345,8 @@ def create_app():
         if viewer_id != event.get("owner_id"):
             event.pop("private_code", None)
         _enrich_event(event, viewer_id=viewer_id)
+        if event.get("visibility") == "private" and viewer_id != event.get("owner_id") and not any(p["is_self"] for p in event["participants"]):
+            return jsonify({"success": False, "error": "event not found"}), 404
         return jsonify({"success": True, "data": event}), 200
 
     @app.route("/events/<int:event_id>/join", methods=["POST"])
@@ -379,15 +400,21 @@ def create_app():
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
         data = flask_request.get_json(silent=True) or {}
-        code = data.get("private_code")
+        code = _clean_code(data.get("private_code"))
         if not code:
             return jsonify({"success": False, "error": "private_code is required"}), 400
+        if len(_recent_wrong_codes(user_id)) >= code_max_attempts:
+            return jsonify({"success": False, "error": "too many wrong codes, try again in a few minutes"}), 429
+        if not code_format.fullmatch(code):
+            _recent_wrong_codes(user_id).append(time.time())
+            return jsonify({"success": False, "error": "invalid private code"}), 403
         try:
             ev_resp = _io_get(f"/events/by-code/{code}")
         except requests.RequestException as e:
             app.logger.error(f"io-service unreachable: {e}")
             return jsonify({"success": False, "error": "io-service unreachable"}), 503
         if ev_resp.status_code == 404:
+            _recent_wrong_codes(user_id).append(time.time())
             return jsonify({"success": False, "error": "invalid private code"}), 403
         if ev_resp.status_code != 200:
             return jsonify({"success": False, "error": "failed to load event"}), 502
@@ -404,9 +431,11 @@ def create_app():
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
         data = flask_request.get_json(silent=True) or {}
-        code = data.get("private_code")
+        code = _clean_code(data.get("private_code"))
         if not code:
             return jsonify({"success": False, "error": "private_code is required"}), 400
+        if len(_recent_wrong_codes(user_id)) >= code_max_attempts:
+            return jsonify({"success": False, "error": "too many wrong codes, try again in a few minutes"}), 429
         try:
             ev_resp = _io_get(f"/events/{event_id}")
         except requests.RequestException as e:
@@ -418,6 +447,7 @@ def create_app():
             return jsonify({"success": False, "error": "failed to load event"}), 502
         event = ev_resp.json()["data"]
         if event.get("private_code") != code:
+            _recent_wrong_codes(user_id).append(time.time())
             return jsonify({"success": False, "error": "invalid private code"}), 403
         try:
             return _join_private_flow(event, user_id)
@@ -461,6 +491,11 @@ def create_app():
         user_id, err = _current_user()
         if err:
             return jsonify({"success": False, "error": err[0]}), err[1]
+        event, load_err, _ = _load_event(event_id)
+        if load_err:
+            return jsonify({"success": False, "error": load_err[0]}), load_err[1]
+        if event.get("status") == "completed":
+            return jsonify({"success": False, "error": "cannot leave a completed event"}), 409
         try:
             resp = _io_delete(f"/events/{event_id}/participants/{user_id}")
         except requests.RequestException as e:

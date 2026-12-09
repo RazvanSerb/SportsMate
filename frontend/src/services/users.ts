@@ -7,15 +7,11 @@ interface ApiResponse<T> {
 }
 
 export const userService = {
-  getUser(userId: number) {
-    return api.get<ApiResponse<UserProfile>>(`/io/users/${userId}`);
-  },
-
-  getUserByUsername(username: string) {
-    return api.get<ApiResponse<UserProfile>>(`/io/users/by-username/${username}`);
+  getUser(userId: number, eventId?: number) {
+    return api.get<ApiResponse<UserProfile>>(`/users/${userId}${eventId ? `?event_id=${eventId}` : ''}`);
   },
 
   updateUser(userId: number, data: { username?: string; favourite_sport?: string | null; avatar_url?: string | null }) {
-    return api.put<ApiResponse<UserProfile>>(`/io/users/${userId}`, data);
+    return api.put<ApiResponse<UserProfile>>(`/users/${userId}`, data);
   },
 };

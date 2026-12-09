@@ -7,6 +7,7 @@ import styles from './EventChat.module.css';
 interface EventChatProps {
   eventId: number;
   isParticipant: boolean;
+  usernames?: Record<number, string>;
 }
 
 function formatTime(iso: string) {
@@ -18,7 +19,7 @@ function formatTime(iso: string) {
 
 const POLL_INTERVAL = 3000;
 
-export function EventChat({ eventId, isParticipant }: EventChatProps) {
+export function EventChat({ eventId, isParticipant, usernames }: EventChatProps) {
   const { user } = useAuth();
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
@@ -108,7 +109,7 @@ export function EventChat({ eventId, isParticipant }: EventChatProps) {
                 <div className={styles.messageMeta}>
                   {!isOwn && (
                     <span className={styles.messageSender}>
-                      User #{msg.sender_id}
+                      {usernames?.[msg.sender_id] || `User #${msg.sender_id}`}
                     </span>
                   )}
                   <span className={styles.messageTime}>
