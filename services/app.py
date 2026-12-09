@@ -61,6 +61,9 @@ def create_app():
     app.config["TRUST_ATTENDANCE_WEIGHT"] = float(os.environ.get("TRUST_ATTENDANCE_WEIGHT", "0.4"))
     app.config["TRUST_FEEDBACK_WEIGHT"] = float(os.environ.get("TRUST_FEEDBACK_WEIGHT", "0.6"))
     app.config["TRUST_LOW_THRESHOLD"] = float(os.environ.get("TRUST_LOW_THRESHOLD", "3.0"))
+    app.config["TRUST_SCORING_STRATEGY"] = os.environ.get("TRUST_SCORING_STRATEGY", "weighted")
+    if app.config["TRUST_SCORING_STRATEGY"] not in ("weighted", "attendance_only"):
+        raise ValueError(f"unknown trust score strategy: {app.config['TRUST_SCORING_STRATEGY']}")
     app.config["MESSAGE_MAX_CHARS"] = int(os.environ.get("MESSAGE_MAX_CHARS", "1000"))
     app.config["PRIVATE_CODE_MAX_ATTEMPTS"] = int(os.environ.get("PRIVATE_CODE_MAX_ATTEMPTS", "5"))
     app.config["PRIVATE_CODE_WINDOW_SECONDS"] = int(os.environ.get("PRIVATE_CODE_WINDOW_SECONDS", "600"))

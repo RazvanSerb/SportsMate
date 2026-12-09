@@ -143,6 +143,7 @@ services:
       TRUST_THRESHOLD: "3.0"
       TRUST_DEFAULT_SCORE: "5.0"
       TRUST_LOW_THRESHOLD: "3.0"
+      TRUST_SCORING_STRATEGY: weighted
     # Postgres may not accept connections yet on first start.
     restart: on-failure
     networks:

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 
+import event_service
 from database import Event, EventParticipant, User, db
 
 
@@ -156,3 +157,94 @@ def test_cannot_leave_a_completed_event(client, make_token):
     event_id = seed_private_event(client, status="completed")
     resp = client.delete(f"/events/{event_id}/leave", headers={"Authorization": f"Bearer {make_token(uid=2)}"})
     assert resp.status_code == 409
+
+
+def seed_public_event(client, statuses, status="open"):
+    with client.application.app_context():
+        for index in range(1, 5):
+            db.session.add(User(username=f"user{index}", email=f"user{index}@example.com", pass_hash="x"))
+        db.session.flush()
+        event = Event(
+            owner_id=1,
+            sport="Tennis",
+            location="Court",
+            start_time=datetime(2099, 1, 1, 10, tzinfo=timezone.utc),
+            end_time=datetime(2099, 1, 1, 12, tzinfo=timezone.utc),
+            max_players=4,
+            status=status,
+        )
+        db.session.add(event)
+        db.session.flush()
+        for user_id, participant_status in statuses.items():
+            db.session.add(EventParticipant(event_id=event.id, user_id=user_id, status=participant_status))
+        db.session.commit()
+        return event.id
+
+
+def participant_status(client, event_id, user_id):
+    with client.application.app_context():
+        return db.session.get(EventParticipant, (event_id, user_id)).status
+
+
+def test_only_pending_participants_can_be_approved_or_rejected(client, auth_headers):
+    event_id = seed_public_event(client, {2: "confirmed", 3: "pending"})
+    resp = client.post(f"/events/{event_id}/reject/2", headers=auth_headers)
+    assert resp.status_code == 409
+    assert resp.get_json()["error"] == "cannot change participant status from 'confirmed' to 'rejected'"
+    assert client.post(f"/events/{event_id}/approve/2", headers=auth_headers).status_code == 409
+    assert client.post(f"/events/{event_id}/approve/4", headers=auth_headers).status_code == 404
+    assert client.post(f"/events/{event_id}/reject/3", headers=auth_headers).status_code == 200
+    assert participant_status(client, event_id, 2) == "confirmed"
+    assert participant_status(client, event_id, 3) == "rejected"
+
+
+def test_attendance_skips_participants_with_invalid_transition(client, auth_headers):
+    event_id = seed_public_event(client, {2: "confirmed", 3: "pending"})
+    resp = client.post(
+        f"/events/{event_id}/attendance",
+        json={"attendance": {"2": True, "3": True}},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 207
+    assert participant_status(client, event_id, 2) == "attended"
+    assert participant_status(client, event_id, 3) == "pending"
+
+
+def test_event_with_unknown_status_cannot_be_completed(client, auth_headers):
+    event_id = seed_public_event(client, {}, status="cancelled")
+    assert client.post(f"/events/{event_id}/complete", headers=auth_headers).status_code == 409
+
+
+def test_join_stays_pending_when_trust_score_is_unavailable(client, make_token, monkeypatch):
+    def broken(user_id):
+        raise ValueError("bad score")
+
+    event_id = seed_public_event(client, {})
+    monkeypatch.setattr(event_service.feedback, "get_trust_score", broken)
+    resp = client.post(f"/events/{event_id}/join", headers={"Authorization": f"Bearer {make_token(uid=2)}"})
+    assert resp.status_code == 202
+    assert resp.get_json()["data"]["trust_score"] is None
+    assert participant_status(client, event_id, 2) == "pending"
+
+
+def test_naive_event_times_are_treated_as_utc(client, auth_headers):
+    seed_public_event(client, {})
+    event = {"sport": "Tennis", "location": "Court", "max_players": 4}
+    resp = client.post(
+        "/events",
+        json={**event, "start_time": "2099-02-01T10:00:00", "end_time": "2099-02-01T12:00:00"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201
+    resp = client.post(
+        "/events",
+        json={**event, "start_time": "2099-02-01T11:00:00+00:00", "end_time": "2099-02-01T13:00:00+00:00"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 409
+
+
+def test_list_events_reports_invalid_filters(client, auth_headers):
+    resp = client.get("/events?from=yesterday", headers=auth_headers)
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "invalid 'from' datetime"

@@ -29,6 +29,10 @@ def low_threshold():
     return current_app.config["TRUST_LOW_THRESHOLD"]
 
 
+def scoring_strategy():
+    return current_app.config["TRUST_SCORING_STRATEGY"]
+
+
 def read(result):
     response, status = result
     payload = response.get_json(silent=True)
@@ -78,6 +82,10 @@ def avg_feedback(user_id):
 def compute_score(user_id):
     attendance = attendance_rate(user_id)
     feedback_avg = avg_feedback(user_id)
+    if scoring_strategy() == "attendance_only":
+        if attendance is None:
+            return default_score()
+        return max(SCORE_MIN, min(SCORE_MAX, round(SCORE_MIN + (SCORE_MAX - SCORE_MIN) * attendance, 2)))
     if attendance is None and feedback_avg is None:
         return default_score()
     attendance_component = (

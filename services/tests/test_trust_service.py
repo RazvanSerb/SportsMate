@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
 
+import pytest
+
+from app import create_app
 from database import Event, EventParticipant, User, db
 
 
@@ -151,3 +154,23 @@ def test_rejected_or_waitlisted_events_do_not_count_as_absences(client):
     assert resp.get_json()["data"]["score"] == 5.0
     resp = client.post("/trust-scores/3/recalculate")
     assert resp.get_json()["data"]["score"] == 3.4
+
+
+def test_attendance_only_strategy_ignores_feedback(client, auth_headers, monkeypatch):
+    event_id = seed_event(client, {1: "attended", 2: "attended"})
+    client.post(
+        "/trust-scores/feedback",
+        json={"reviewee_id": 2, "event_id": event_id, "score": 1},
+        headers=auth_headers,
+    )
+    resp = client.post("/trust-scores/2/recalculate")
+    assert resp.get_json()["data"]["score"] == 2.6
+    client.application.config["TRUST_SCORING_STRATEGY"] = "attendance_only"
+    resp = client.post("/trust-scores/2/recalculate")
+    assert resp.get_json()["data"]["score"] == 5.0
+
+
+def test_unknown_scoring_strategy_is_rejected(monkeypatch):
+    monkeypatch.setenv("TRUST_SCORING_STRATEGY", "nope")
+    with pytest.raises(ValueError):
+        create_app()
