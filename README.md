@@ -27,7 +27,7 @@ idp-sportsmate/
 | Service            | URL                     | Description           |
 |--------------------|-------------------------|-----------------------|
 | **Kong Gateway**   | `http://localhost:8000` | API Gateway (proxy)   |
-| **Kong Admin**     | not published           | Kong admin API (inside the kong container only) |
+| **Kong Admin**     | not published           | Kong admin API        |
 | **PostgreSQL**     | `http://localhost:5432` | Database (internal)   |
 | **Adminer**        | `http://localhost:8080` | Database web UI       |
 | **Loki**           | `http://localhost:3100` | Log aggregation       |
@@ -39,10 +39,3 @@ idp-sportsmate/
 | **trust-service**  | `http://localhost:5000` | Trust scoring engine  |
 | **social-service** | `http://localhost:5000` | Friends & chat        |
 | **Frontend**       | `http://localhost:80`   | Web UI (nginx)        |
-
-### Secrets
-
-The JWT signing secrets are not stored in the repository. `make up` / `make swarm-up`
-create a git-ignored `.env` with random `JWT_SECRET` and `REFRESH_SECRET` values on
-first use, and Kong and every service read them from there. Without `make`, export both
-variables before running `docker compose` or `docker stack deploy`.
