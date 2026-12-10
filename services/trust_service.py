@@ -1,24 +1,18 @@
 import jwt
 from flask import Blueprint, current_app, jsonify, request as flask_request
 
-from data import feedback, participants
-
 trust_bp = Blueprint("trust", __name__)
 
 SCORE_MIN = 1.0
 SCORE_MAX = 5.0
 
 
+def repo():
+    return current_app.extensions["trust_repository"]
+
+
 def jwt_secret():
     return current_app.config["JWT_SECRET"]
-
-
-def attendance_weight():
-    return current_app.config["TRUST_ATTENDANCE_WEIGHT"]
-
-
-def feedback_weight():
-    return current_app.config["TRUST_FEEDBACK_WEIGHT"]
 
 
 def default_score():
@@ -30,13 +24,7 @@ def low_threshold():
 
 
 def scoring_strategy():
-    return current_app.config["TRUST_SCORING_STRATEGY"]
-
-
-def read(result):
-    response, status = result
-    payload = response.get_json(silent=True)
-    return status, payload if payload is not None else {}
+    return current_app.extensions["trust_scoring_strategy"]
 
 
 def current_user():
@@ -58,7 +46,7 @@ def current_user():
     return None, ("authentication required", 401)
 
 def attendance_rate(user_id):
-    status, body = read(participants.list_user_events(user_id, role="participant"))
+    status, body = repo().list_user_events(user_id, "participant")
     if status != 200:
         return None
     events = body.get("data", [])
@@ -71,7 +59,7 @@ def attendance_rate(user_id):
     return attended / len(relevant)
 
 def avg_feedback(user_id):
-    status, body = read(feedback.get_feedback(user_id))
+    status, body = repo().list_feedback(user_id)
     if status != 200:
         return None
     scores = [item["score"] for item in body.get("data", []) if "score" in item]
@@ -82,23 +70,10 @@ def avg_feedback(user_id):
 def compute_score(user_id):
     attendance = attendance_rate(user_id)
     feedback_avg = avg_feedback(user_id)
-    if scoring_strategy() == "attendance_only":
-        if attendance is None:
-            return default_score()
-        return max(SCORE_MIN, min(SCORE_MAX, round(SCORE_MIN + (SCORE_MAX - SCORE_MIN) * attendance, 2)))
-    if attendance is None and feedback_avg is None:
-        return default_score()
-    attendance_component = (
-        SCORE_MIN + (SCORE_MAX - SCORE_MIN) * attendance
-        if attendance is not None
-        else default_score()
-    )
-    feedback_component = feedback_avg if feedback_avg is not None else default_score()
-    score = attendance_weight() * attendance_component + feedback_weight() * feedback_component
-    return max(SCORE_MIN, min(SCORE_MAX, round(score, 2)))
+    return scoring_strategy().compute(attendance, feedback_avg)
 
 def persist_score(user_id, score):
-    status, body = read(feedback.update_trust_score(user_id, {"score": score}))
+    status, body = repo().save_trust_score(user_id, score)
     if status != 200:
         current_app.logger.error(f"failed to persist trust score for user {user_id}: {status}")
         return None
@@ -117,7 +92,7 @@ def recalculate_user(user_id):
 
 @trust_bp.route("/trust-scores/<int:user_id>", methods=["GET"])
 def get_trust_score(user_id):
-    status, body = read(feedback.get_trust_score(user_id))
+    status, body = repo().get_trust_score(user_id)
     if status == 404:
         return jsonify({"success": False, "error": "user not found"}), 404
     if status != 200:
@@ -148,7 +123,7 @@ def submit_feedback():
         return jsonify({"success": False, "error": f"missing fields: {', '.join(missing)}"}), 400
     if not isinstance(data["score"], int) or not (1 <= data["score"] <= 5):
         return jsonify({"success": False, "error": "score must be an integer between 1 and 5"}), 400
-    parts_status, parts_body = read(participants.list_participants(data["event_id"]))
+    parts_status, parts_body = repo().list_participants(data["event_id"])
     if parts_status != 200:
         return jsonify({"success": False, "error": "failed to load participants"}), parts_status
     parts = parts_body.get("data", [])
@@ -164,12 +139,12 @@ def submit_feedback():
             "success": False,
             "error": "can only rate participants who attended the event",
         }), 409
-    status, body = read(feedback.create_feedback({
+    status, body = repo().create_feedback({
         "reviewer_id": reviewer_id,
         "reviewee_id": data["reviewee_id"],
         "event_id": data["event_id"],
         "score": data["score"],
-    }))
+    })
     if status != 201:
         return jsonify({"success": False, "error": body.get("error", "failed to submit feedback")}), status
     recalc = recalculate_user(data["reviewee_id"])
@@ -184,7 +159,7 @@ def list_given_feedback():
     if err:
         return jsonify({"success": False, "error": err[0]}), err[1]
     event_id = flask_request.args.get("event_id", type=int)
-    status, body = read(feedback.get_feedback_by_reviewer(reviewer_id, event_id=event_id))
+    status, body = repo().list_given_feedback(reviewer_id, event_id)
     if status != 200:
         return jsonify({"success": False, "error": "failed to load feedback"}), status
     return jsonify({"success": True, "data": body.get("data", [])}), 200
@@ -200,7 +175,7 @@ def recalculate_event(event_id=None):
         event_id = data.get("event_id")
     if not event_id:
         return jsonify({"success": False, "error": "event_id is required"}), 400
-    status, body = read(participants.list_participants(event_id))
+    status, body = repo().list_participants(event_id)
     if status == 404:
         return jsonify({"success": False, "error": "event not found"}), 404
     if status != 200:

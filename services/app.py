@@ -10,11 +10,15 @@ from sqlalchemy.pool import StaticPool
 from database import db, migrate
 
 from auth_service import auth_bp
+from circuit_breaker import CircuitBreaker
+from event_repository import DatabaseEventRepository
 from event_service import events_bp
+from scoring import create_strategy
 from social_service import social_bp
-from trust_service import trust_bp
+from trust_repository import DatabaseTrustRepository
+from trust_service import trust_bp, SCORE_MIN, SCORE_MAX
 
-def create_app():
+def create_app(event_repository=None, trust_repository=None):
     app = Flask(__name__)
 
     service_name = os.environ.get("SERVICE_NAME", "monolith")
@@ -62,11 +66,28 @@ def create_app():
     app.config["TRUST_FEEDBACK_WEIGHT"] = float(os.environ.get("TRUST_FEEDBACK_WEIGHT", "0.6"))
     app.config["TRUST_LOW_THRESHOLD"] = float(os.environ.get("TRUST_LOW_THRESHOLD", "3.0"))
     app.config["TRUST_SCORING_STRATEGY"] = os.environ.get("TRUST_SCORING_STRATEGY", "weighted")
-    if app.config["TRUST_SCORING_STRATEGY"] not in ("weighted", "attendance_only"):
-        raise ValueError(f"unknown trust score strategy: {app.config['TRUST_SCORING_STRATEGY']}")
+    app.config["TRUST_CB_FAILURE_THRESHOLD"] = int(os.environ.get("TRUST_CB_FAILURE_THRESHOLD", "3"))
+    app.config["TRUST_CB_RESET_TIMEOUT"] = float(os.environ.get("TRUST_CB_RESET_TIMEOUT", "30"))
     app.config["MESSAGE_MAX_CHARS"] = int(os.environ.get("MESSAGE_MAX_CHARS", "1000"))
     app.config["PRIVATE_CODE_MAX_ATTEMPTS"] = int(os.environ.get("PRIVATE_CODE_MAX_ATTEMPTS", "5"))
     app.config["PRIVATE_CODE_WINDOW_SECONDS"] = int(os.environ.get("PRIVATE_CODE_WINDOW_SECONDS", "600"))
+
+    app.extensions["event_repository"] = event_repository or DatabaseEventRepository()
+    app.extensions["trust_repository"] = trust_repository or DatabaseTrustRepository()
+    app.extensions["trust_scoring_strategy"] = create_strategy(
+        app.config["TRUST_SCORING_STRATEGY"],
+        app.config["TRUST_DEFAULT_SCORE"],
+        SCORE_MIN,
+        SCORE_MAX,
+        app.config["TRUST_ATTENDANCE_WEIGHT"],
+        app.config["TRUST_FEEDBACK_WEIGHT"],
+    )
+    app.extensions["trust_breaker"] = CircuitBreaker(
+        "trust",
+        failure_threshold=app.config["TRUST_CB_FAILURE_THRESHOLD"],
+        reset_timeout=app.config["TRUST_CB_RESET_TIMEOUT"],
+        logger=app.logger,
+    )
 
     db.init_app(app)
     migrate.init_app(app, db)

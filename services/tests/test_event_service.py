@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-import event_service
+import event_repository
 from database import Event, EventParticipant, User, db
 
 
@@ -220,7 +220,7 @@ def test_join_stays_pending_when_trust_score_is_unavailable(client, make_token, 
         raise ValueError("bad score")
 
     event_id = seed_public_event(client, {})
-    monkeypatch.setattr(event_service.feedback, "get_trust_score", broken)
+    monkeypatch.setattr(event_repository.feedback, "get_trust_score", broken)
     resp = client.post(f"/events/{event_id}/join", headers={"Authorization": f"Bearer {make_token(uid=2)}"})
     assert resp.status_code == 202
     assert resp.get_json()["data"]["trust_score"] is None
