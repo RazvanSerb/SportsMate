@@ -1,0 +1,107 @@
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 06a2dcc..1c2ce4e 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -198,6 +198,7 @@ services:
+       IO_BASE_URL: http://io-service:5000
+       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is not set, run make up or export it}
+       TRUST_LOW_THRESHOLD: "3.0"
++      TRUST_SCORING_STRATEGY: weighted
+     networks:
+       - gateway-net
+       - logging-net
+diff --git a/services/trust-service/scoring.py b/services/trust-service/scoring.py
+index 358474f..b52a095 100644
+--- a/services/trust-service/scoring.py
++++ b/services/trust-service/scoring.py
+@@ -45,7 +45,18 @@ class WeightedTrustScoreStrategy(TrustScoreStrategy):
+         return self._clamp(score)
+ 
+ 
++class AttendanceOnlyTrustScoreStrategy(TrustScoreStrategy):
++    """Alternative algorithm: the score depends only on attendance."""
++
++    def compute(self, attendance, feedback):
++        if attendance is None:
++            return self.default_score
++        return self._clamp(self._attendance_component(attendance))
++
++
+ def create_strategy(name, default_score, score_min, score_max, attendance_weight, feedback_weight):
++    if name == "attendance_only":
++        return AttendanceOnlyTrustScoreStrategy(default_score, score_min, score_max)
+     if name != "weighted":
+         raise ValueError(f"unknown trust score strategy: {name}")
+     return WeightedTrustScoreStrategy(default_score, score_min, score_max, attendance_weight, feedback_weight)
+diff --git a/services/trust-service/tests/test_design_patterns.py b/services/trust-service/tests/test_design_patterns.py
+index 2e589d4..063a66c 100644
+--- a/services/trust-service/tests/test_design_patterns.py
++++ b/services/trust-service/tests/test_design_patterns.py
+@@ -3,6 +3,7 @@ import pytest
+ import app as app_module
+ from scoring import (
+     WeightedTrustScoreStrategy,
++    AttendanceOnlyTrustScoreStrategy,
+     create_strategy,
+ )
+ from tests.in_memory_repository import InMemoryTrustRepository
+@@ -49,8 +50,16 @@ def test_weighted_strategy_mixes_attendance_and_feedback():
+     assert _weighted().compute(0.0, None) == 3.4
+ 
+ 
++def test_attendance_only_strategy_ignores_feedback():
++    strategy = AttendanceOnlyTrustScoreStrategy(5.0, 1.0, 5.0)
++    assert strategy.compute(None, 1.0) == 5.0
++    assert strategy.compute(0.5, 1.0) == 3.0
++    assert strategy.compute(1.0, 1.0) == 5.0
++
++
+ def test_strategy_selected_by_configuration():
+     assert isinstance(create_strategy("weighted", 5.0, 1.0, 5.0, 0.4, 0.6), WeightedTrustScoreStrategy)
++    assert isinstance(create_strategy("attendance_only", 5.0, 1.0, 5.0, 0.4, 0.6), AttendanceOnlyTrustScoreStrategy)
+     with pytest.raises(ValueError):
+         create_strategy("unknown", 5.0, 1.0, 5.0, 0.4, 0.6)
+ 
+@@ -65,6 +74,15 @@ def test_recalculate_uses_weighted_strategy_by_default(monkeypatch):
+     assert repo.scores[2] == 3.0
+ 
+ 
++def test_recalculate_uses_configured_strategy(monkeypatch):
++    repo = _history()
++    repo.feedback[2] = [{"score": 5}]
++    resp = _client(repo, monkeypatch, strategy="attendance_only").post("/trust-scores/2/recalculate")
++    assert resp.status_code == 200
++    assert resp.get_json()["data"]["score"] == 3.0
++    assert resp.get_json()["data"]["level"] == "high"
++
++
+ # Repository
+ 
+ 
+diff --git a/services/trust-service/tests/test_trust_service.py b/services/trust-service/tests/test_trust_service.py
+index d0f9f1b..7384e4e 100644
+--- a/services/trust-service/tests/test_trust_service.py
++++ b/services/trust-service/tests/test_trust_service.py
+@@ -176,6 +176,22 @@ def test_rejected_or_waitlisted_events_do_not_count_as_absences(client, monkeypa
+     assert resp.get_json()["data"]["score"] == 5.0
+ 
+ 
++def test_attendance_only_strategy_ignores_feedback(monkeypatch):
++    def fake_get(url, timeout=None, **kw):
++        if url.endswith("/events"):
++            return _FakeResp(200, {"data": [{"id": 1, "status": "completed", "membership": "attended"}]})
++        return _FakeResp(200, {"data": [{"score": 1}]})
++
++    monkeypatch.setenv("TRUST_SCORING_STRATEGY", "attendance_only")
++    monkeypatch.setattr(app_module.requests, "get", fake_get)
++    monkeypatch.setattr(
++        app_module.requests, "put",
++        lambda url, json=None, timeout=None, **kw: _FakeResp(200, {"data": {}}),
++    )
++    resp = app_module.create_app().test_client().post("/trust-scores/7/recalculate")
++    assert resp.get_json()["data"]["score"] == 5.0
++
++
+ def test_unknown_scoring_strategy_is_rejected(monkeypatch):
+     monkeypatch.setenv("TRUST_SCORING_STRATEGY", "nope")
+     with pytest.raises(ValueError):

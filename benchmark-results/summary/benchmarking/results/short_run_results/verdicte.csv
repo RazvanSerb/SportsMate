@@ -1,0 +1,7 @@
+,ipoteza,rezultat,in favoare,in defavoare,date,observatii
+H1,Microserviciile izoleaza mai bine defectele si schimbarile,partial sustinuta (rezultate in directii opuse),16/28,9,estimate din pilot,
+H2,Monolitul are latenta mai mica si consum mai mic de resurse,partial sustinuta,18/20,0,estimate din pilot,
+H3,Pattern-urile reduc efortul de mentenanta,nesustinuta,0/3,0,patch-urile S1-S4,
+H4,Pattern-urile imbunatatesc modularitatea,partial sustinuta,7/10,0,analiză statică,
+H5,Pattern-urile introduc overhead,nesustinuta,0/6,0,estimate din pilot,doar latenta; throughput-ul e dat de pauza utilizatorilor la toate nivelurile
+H6,Pattern-urile cresc limita superioara de utilizatori simultani,nesustinuta,0/1,0,estimate din pilot,fara monolit: rampa nu a atins limita

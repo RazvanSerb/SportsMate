@@ -1,0 +1,9 @@
+variant,run,startup_s
+microservices,1,0.7316609999979846
+monolith,1,0.3871137920032197
+microservices-design-patterns,1,0.8215411669989408
+monolith-design-patterns,1,0.3665216240005975
+monolith,2,0.37415341599989915
+microservices-design-patterns,2,0.7461071669968078
+monolith-design-patterns,2,0.31656133299838984
+microservices,2,0.7771942080034933

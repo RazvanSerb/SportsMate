@@ -1,0 +1,163 @@
+diff --git a/services/event-service/app.py b/services/event-service/app.py
+index 46b6beb..adbd96d 100644
+--- a/services/event-service/app.py
++++ b/services/event-service/app.py
+@@ -144,7 +144,7 @@ def create_app(repository=None):
+         for ev in resp.json().get("data", []):
+             if new_id is not None and ev["id"] == new_id:
+                 continue
+-            if ev.get("status") == "completed":
++            if ev.get("status") in ("completed", "cancelled"):
+                 continue
+             if ev.get("membership") in ("rejected", "no_show"):
+                 continue
+@@ -797,6 +797,29 @@ def create_app(repository=None):
+         app.logger.info(f"event {event_id} started by user {user_id}")
+         return jsonify({"success": True, "data": body["data"]}), 200
+ 
++    @app.route("/events/<int:event_id>/cancel", methods=["POST"])
++    def cancel_event(event_id):
++        user_id, err = _current_user()
++        if err:
++            return jsonify({"success": False, "error": err[0]}), err[1]
++        event, load_err, _ = _load_event(event_id)
++        if load_err:
++            return jsonify({"success": False, "error": load_err[0]}), load_err[1]
++        if event["owner_id"] != user_id:
++            return jsonify({"success": False, "error": "only the organizer can cancel the event"}), 403
++        if not event_state(event.get("status")).can_transition_to("cancelled"):
++            return jsonify({"success": False, "error": f"event status must be 'open' to cancel (currently: {event.get('status')})"}), 409
++        try:
++            resp = repo.update_event(event_id, {"status": "cancelled"})
++        except requests.RequestException as e:
++            app.logger.error(f"io-service unreachable: {e}")
++            return jsonify({"success": False, "error": "io-service unreachable"}), 503
++        body = resp.json() if resp.content else {}
++        if resp.status_code != 200:
++            return jsonify({"success": False, "error": body.get("error", "failed to cancel event")}), resp.status_code
++        app.logger.info(f"event {event_id} cancelled by user {user_id}")
++        return jsonify({"success": True, "data": body["data"]}), 200
++
+     @app.route("/events/<int:event_id>/reject/<int:target_uid>", methods=["POST"])
+     def reject_participant(event_id, target_uid):
+         user_id, err = _current_user()
+diff --git a/services/event-service/states.py b/services/event-service/states.py
+index 6632858..24c1672 100644
+--- a/services/event-service/states.py
++++ b/services/event-service/states.py
+@@ -15,7 +15,7 @@ class EventState:
+ 
+ class OpenEventState(EventState):
+     name = "open"
+-    allowed_transitions = ("in_progress", "completed")
++    allowed_transitions = ("in_progress", "completed", "cancelled")
+     accepts_participants = True
+ 
+ 
+@@ -28,7 +28,11 @@ class CompletedEventState(EventState):
+     name = "completed"
+ 
+ 
+-EVENT_STATES = {s.name: s() for s in (OpenEventState, InProgressEventState, CompletedEventState)}
++class CancelledEventState(EventState):
++    name = "cancelled"
++
++
++EVENT_STATES = {s.name: s() for s in (OpenEventState, InProgressEventState, CompletedEventState, CancelledEventState)}
+ 
+ 
+ def event_state(status):
+diff --git a/services/event-service/tests/test_design_patterns.py b/services/event-service/tests/test_design_patterns.py
+index fd7f966..98b6a03 100644
+--- a/services/event-service/tests/test_design_patterns.py
++++ b/services/event-service/tests/test_design_patterns.py
+@@ -91,10 +91,13 @@ def _client(repo):
+ def test_event_state_transitions():
+     assert event_state("open").can_transition_to("in_progress")
+     assert event_state("open").can_transition_to("completed")
++    assert event_state("open").can_transition_to("cancelled")
+     assert event_state("in_progress").can_transition_to("completed")
+     assert not event_state("in_progress").can_transition_to("open")
+     assert not event_state("completed").can_transition_to("in_progress")
+     assert not event_state("completed").can_transition_to("completed")
++    assert not event_state("in_progress").can_transition_to("cancelled")
++    assert not event_state("cancelled").can_transition_to("completed")
+     assert not event_state("unknown").can_transition_to("open")
+ 
+ 
+@@ -102,6 +105,7 @@ def test_only_open_events_accept_participants():
+     assert event_state("open").accepts_participants
+     assert not event_state("in_progress").accepts_participants
+     assert not event_state("completed").accepts_participants
++    assert not event_state("cancelled").accepts_participants
+ 
+ 
+ def test_participant_state_transitions():
+diff --git a/services/event-service/tests/test_event_service.py b/services/event-service/tests/test_event_service.py
+index dbc3f77..749f823 100644
+--- a/services/event-service/tests/test_event_service.py
++++ b/services/event-service/tests/test_event_service.py
+@@ -253,3 +253,63 @@ def test_list_events_reports_invalid_filters(client, auth_headers, monkeypatch):
+     resp = client.get("/events?from=yesterday", headers=auth_headers)
+     assert resp.status_code == 400
+     assert resp.get_json()["error"] == "invalid 'from' datetime"
++
++
++def test_only_the_organizer_can_cancel_an_open_event(client, auth_headers, make_token, monkeypatch):
++    assert client.post("/events/7/cancel").status_code == 401
++    monkeypatch.setattr(
++        app_module.requests, "get",
++        lambda url, timeout=None, **kw: _FakeResp(404, {"error": "event not found"}),
++    )
++    assert client.post("/events/8/cancel", headers=auth_headers).status_code == 404
++    fake_get, _ = _fake_event_io({})
++    monkeypatch.setattr(app_module.requests, "get", fake_get)
++    monkeypatch.setattr(
++        app_module.requests, "put",
++        lambda url, json=None, timeout=None, **kw: _FakeResp(200, {"data": {"id": 7, **json}}),
++    )
++    other = {"Authorization": f"Bearer {make_token(uid=2)}"}
++    assert client.post("/events/7/cancel", headers=other).status_code == 403
++    resp = client.post("/events/7/cancel", headers=auth_headers)
++    assert resp.status_code == 200
++    assert resp.get_json()["data"]["status"] == "cancelled"
++
++
++def test_cancelled_event_can_only_be_left(client, auth_headers, make_token, monkeypatch):
++    fake_get, _ = _fake_event_io({2: "confirmed"}, event_status="cancelled")
++    monkeypatch.setattr(app_module.requests, "get", fake_get)
++    monkeypatch.setattr(
++        app_module.requests, "delete",
++        lambda url, timeout=None, **kw: _FakeResp(200, {"data": {"event_id": 7, "user_id": 2}}),
++    )
++    player = {"Authorization": f"Bearer {make_token(uid=2)}"}
++    newcomer = {"Authorization": f"Bearer {make_token(uid=3)}"}
++    assert client.post("/events/7/cancel", headers=auth_headers).status_code == 409
++    assert client.post("/events/7/join", headers=newcomer).status_code == 409
++    assert client.post("/events/7/accept-invite", headers=newcomer).status_code == 409
++    assert client.post("/events/7/invite/3", headers=auth_headers).status_code == 409
++    assert client.post("/events/7/start", headers=auth_headers).status_code == 409
++    assert client.post("/events/7/complete", headers=auth_headers).status_code == 409
++    assert client.delete("/events/7/leave", headers=player).status_code == 200
++
++
++def test_cancelled_event_does_not_block_the_same_time_slot(client, auth_headers, monkeypatch):
++    cancelled = {
++        "id": 1, "status": "cancelled", "membership": "owner",
++        "start_time": "2099-01-01T10:00:00+00:00", "end_time": "2099-01-01T12:00:00+00:00",
++    }
++    monkeypatch.setattr(
++        app_module.requests, "get",
++        lambda url, timeout=None, **kw: _FakeResp(200, {"data": [cancelled]}),
++    )
++    monkeypatch.setattr(
++        app_module.requests, "post",
++        lambda url, json=None, timeout=None, **kw: _FakeResp(201, {"data": {"id": 2}}),
++    )
++    event = {"sport": "Tennis", "location": "Court", "max_players": 4}
++    resp = client.post(
++        "/events",
++        json={**event, "start_time": "2099-01-01T11:00:00+00:00", "end_time": "2099-01-01T13:00:00+00:00"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 201
