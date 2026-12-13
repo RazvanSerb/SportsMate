@@ -1,0 +1,21 @@
+services:
+  kong:
+    cpus: 1.0
+    mem_limit: 512m
+    environment:
+      KONG_NGINX_WORKER_PROCESSES: "2"
+      KONG_DNS_VALID_TTL: "1"
+      KONG_DNS_STALE_TTL: "1"
+      KONG_DNS_NOT_FOUND_TTL: "1"
+      KONG_DNS_ERROR_TTL: "1"
+      KONG_LOG_LEVEL: warn
+  postgres:
+    cpus: 1.0
+    mem_limit: 512m
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=128MB"]
+  monolith:
+    cpus: 2.0
+    mem_limit: 1000m
+    restart: on-failure
+    environment:
+      JWT_EXP: "1440"

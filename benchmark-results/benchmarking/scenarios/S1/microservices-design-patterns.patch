@@ -1,0 +1,233 @@
+diff --git a/services/event-service/app.py b/services/event-service/app.py
+index 5bcd9a1..46b6beb 100644
+--- a/services/event-service/app.py
++++ b/services/event-service/app.py
+@@ -15,6 +15,7 @@ from join_validators import (
+     PrivateEventValidator,
+     EventOpenValidator,
+     NotOwnerValidator,
++    NoOverlapValidator,
+     build_join_chain,
+ )
+ from circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
+@@ -127,9 +128,39 @@ def create_app(repository=None):
+             dt = dt.replace(tzinfo=timezone.utc)
+         return dt
+ 
++    def _user_has_overlap(user_id, new_event):
++        try:
++            resp = repo.list_user_events(user_id)
++        except requests.RequestException:
++            return False
++        if resp.status_code != 200:
++            return False
++        try:
++            new_start = _as_utc(new_event["start_time"])
++            new_end = _as_utc(new_event["end_time"])
++        except (KeyError, ValueError):
++            return False
++        new_id = new_event.get("id")
++        for ev in resp.json().get("data", []):
++            if new_id is not None and ev["id"] == new_id:
++                continue
++            if ev.get("status") == "completed":
++                continue
++            if ev.get("membership") in ("rejected", "no_show"):
++                continue
++            try:
++                start = _as_utc(ev["start_time"])
++                end = _as_utc(ev["end_time"])
++            except (KeyError, ValueError):
++                continue
++            if start < new_end and new_start < end:
++                return True
++        return False
++
+     join_chain = build_join_chain(
+         EventOpenValidator(),
+         NotOwnerValidator(),
++        NoOverlapValidator(_user_has_overlap),
+     )
+     private_join_chain = PrivateEventValidator()
+     private_join_chain.set_next(join_chain)
+@@ -230,6 +261,8 @@ def create_app(repository=None):
+         private_code = _clean_code(data.get("private_code"))
+         if visibility == "private" and not code_format.fullmatch(private_code):
+             return jsonify({"success": False, "error": "private events require a private_code of at least 6 letters or digits"}), 400
++        if _user_has_overlap(user_id, {"start_time": data["start_time"], "end_time": data["end_time"]}):
++            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
+         payload = {
+             "owner_id": user_id,
+             "sport": data["sport"],
+@@ -692,6 +725,8 @@ def create_app(repository=None):
+         )
+         if not match:
+             return jsonify({"success": False, "error": "no pending invitation for this event"}), 404
++        if _user_has_overlap(user_id, event):
++            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
+         try:
+             resp = repo.update_participant(
+                 event_id,
+@@ -830,6 +865,8 @@ def create_app(repository=None):
+                 continue
+             if ev["owner_id"] == user_id:
+                 continue
++            if _user_has_overlap(user_id, ev):
++                continue
+             ev.pop("private_code", None)
+             out.append(ev)
+         out.sort(key=lambda e: (
+diff --git a/services/event-service/join_validators.py b/services/event-service/join_validators.py
+index e136c54..a4e98b0 100644
+--- a/services/event-service/join_validators.py
++++ b/services/event-service/join_validators.py
+@@ -58,6 +58,17 @@ class NotOwnerValidator(JoinValidator):
+         return None
+ 
+ 
++class NoOverlapValidator(JoinValidator):
++    def __init__(self, has_overlap):
++        super().__init__()
++        self._has_overlap = has_overlap
++
++    def check(self, event, user_id):
++        if self._has_overlap(user_id, event):
++            return "user already has an overlapping event", 409
++        return None
++
++
+ def build_join_chain(*validators):
+     for current, nxt in zip(validators, validators[1:]):
+         current.set_next(nxt)
+diff --git a/services/event-service/tests/test_design_patterns.py b/services/event-service/tests/test_design_patterns.py
+index 33b0a10..fd7f966 100644
+--- a/services/event-service/tests/test_design_patterns.py
++++ b/services/event-service/tests/test_design_patterns.py
+@@ -10,6 +10,7 @@ from join_validators import (
+     PrivateEventValidator,
+     EventOpenValidator,
+     NotOwnerValidator,
++    NoOverlapValidator,
+     build_join_chain,
+ )
+ from circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
+@@ -177,15 +178,18 @@ def test_join_chain_stops_at_first_failing_link():
+     chain = build_join_chain(
+         EventOpenValidator(),
+         NotOwnerValidator(),
++        NoOverlapValidator(lambda uid, ev: True),
+     )
+     assert chain.validate(_event(status="completed"), PLAYER) == ("event is not open for joining", 409)
+     assert chain.validate(_event(), ORGANIZER) == ("owner cannot join their own event", 409)
++    assert chain.validate(_event(), PLAYER) == ("user already has an overlapping event", 409)
+ 
+ 
+ def test_join_chain_passes_valid_request():
+     chain = build_join_chain(
+         EventOpenValidator(),
+         NotOwnerValidator(),
++        NoOverlapValidator(lambda uid, ev: False),
+     )
+     assert chain.validate(_event(), PLAYER) is None
+ 
+@@ -199,6 +203,22 @@ def test_private_link_is_checked_first():
+     )
+ 
+ 
++def test_join_rejects_overlapping_event(trust):
++    repo = InMemoryEventRepository(
++        events=[_event()],
++        user_events={PLAYER: [{
++            "id": 99,
++            "status": "open",
++            "membership": "confirmed",
++            "start_time": "2099-01-01T11:00:00",
++            "end_time": "2099-01-01T13:00:00",
++        }]},
++    )
++    resp = _client(repo).post("/events/7/join", headers=_headers(PLAYER))
++    assert resp.status_code == 409
++    assert "overlapping" in resp.get_json()["error"]
++
++
+ def test_private_join_uses_the_same_chain(trust):
+     repo = InMemoryEventRepository(events=[_event(visibility="private", private_code="ABC234")])
+     client = _client(repo)
+@@ -309,3 +329,29 @@ def test_kick_with_naive_start_time(trust):
+     resp = _client(repo).delete(f"/events/7/kick/{PLAYER}", headers=_headers(ORGANIZER))
+     assert resp.status_code == 200
+     assert PLAYER not in repo.participants[7]
++
++
++def test_create_event_naive_time_against_aware_stored_events(trust):
++    repo = InMemoryEventRepository(
++        user_events={ORGANIZER: [{
++            "id": 99,
++            "status": "open",
++            "membership": "organizer",
++            "start_time": "2099-02-01T11:00:00+00:00",
++            "end_time": "2099-02-01T13:00:00+00:00",
++        }]},
++    )
++    client = _client(repo)
++    body = {"sport": "Football", "location": "Arena", "max_players": 10}
++    resp = client.post(
++        "/events",
++        json={**body, "start_time": "2099-02-01T10:00:00", "end_time": "2099-02-01T12:00:00"},
++        headers=_headers(ORGANIZER),
++    )
++    assert resp.status_code == 409
++    resp = client.post(
++        "/events",
++        json={**body, "start_time": "2099-02-01T14:00:00", "end_time": "2099-02-01T15:00:00+00:00"},
++        headers=_headers(ORGANIZER),
++    )
++    assert resp.status_code == 201
+diff --git a/services/event-service/tests/test_event_service.py b/services/event-service/tests/test_event_service.py
+index 7046d40..dbc3f77 100644
+--- a/services/event-service/tests/test_event_service.py
++++ b/services/event-service/tests/test_event_service.py
+@@ -158,6 +158,8 @@ def _fake_event_io(statuses, event_status="open"):
+     def fake_get(url, timeout=None, **kw):
+         if url.endswith("/participants"):
+             return _FakeResp(200, {"data": [{"user_id": uid, "status": s} for uid, s in statuses.items()]})
++        if "/users/" in url:
++            return _FakeResp(200, {"data": []})
+         return _FakeResp(200, {"data": event})
+ 
+     def fake_write(url, json=None, timeout=None, **kw):
+@@ -215,6 +217,34 @@ def test_join_stays_pending_when_trust_service_is_unavailable(client, make_token
+     assert statuses == {2: "pending"}
+ 
+ 
++def test_naive_event_times_are_treated_as_utc(client, auth_headers, monkeypatch):
++    existing = {
++        "id": 1, "status": "open", "membership": "owner",
++        "start_time": "2099-01-01T10:00:00+00:00", "end_time": "2099-01-01T12:00:00+00:00",
++    }
++    monkeypatch.setattr(
++        app_module.requests, "get",
++        lambda url, timeout=None, **kw: _FakeResp(200, {"data": [existing]}),
++    )
++    monkeypatch.setattr(
++        app_module.requests, "post",
++        lambda url, json=None, timeout=None, **kw: _FakeResp(201, {"data": {"id": 2}}),
++    )
++    event = {"sport": "Tennis", "location": "Court", "max_players": 4}
++    resp = client.post(
++        "/events",
++        json={**event, "start_time": "2099-02-01T10:00:00", "end_time": "2099-02-01T12:00:00"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 201
++    resp = client.post(
++        "/events",
++        json={**event, "start_time": "2099-01-01T11:00:00", "end_time": "2099-01-01T13:00:00"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 409
++
++
+ def test_list_events_reports_invalid_filters(client, auth_headers, monkeypatch):
+     monkeypatch.setattr(
+         app_module.requests, "get",

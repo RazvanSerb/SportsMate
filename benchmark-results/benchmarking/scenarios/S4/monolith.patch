@@ -1,0 +1,55 @@
+diff --git a/services/app.py b/services/app.py
+index c41cc5b..3578d2e 100644
+--- a/services/app.py
++++ b/services/app.py
+@@ -96,6 +96,7 @@ def create_app():
+                 conn.execute(text("ALTER TABLE events ADD COLUMN IF NOT EXISTS private_code VARCHAR(128)"))
+                 conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS favourite_sport VARCHAR(50)"))
+                 conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(500)"))
++                conn.execute(text("DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'events' AND column_name = 'location') THEN ALTER TABLE events RENAME COLUMN location TO venue; END IF; END $$"))
+                 conn.commit()
+         except Exception as e:
+             app.logger.warning(f"schema migration check failed (non-fatal): {e}")
+diff --git a/services/database.py b/services/database.py
+index 8b24d73..b6d889a 100644
+--- a/services/database.py
++++ b/services/database.py
+@@ -34,7 +34,7 @@ class Event(db.Model):
+     id = db.Column(db.Integer, primary_key=True)
+     owner_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+     sport = db.Column(db.String(50), nullable=False)
+-    location = db.Column(db.String(200), nullable=False)
++    location = db.Column("venue", db.String(200), nullable=False)
+     start_time = db.Column(db.DateTime(timezone=True), nullable=False)
+     end_time = db.Column(db.DateTime(timezone=True), nullable=False)
+     max_players = db.Column(db.Integer, nullable=False)
+diff --git a/services/tests/test_database.py b/services/tests/test_database.py
+index e4bb06e..42c0559 100644
+--- a/services/tests/test_database.py
++++ b/services/tests/test_database.py
+@@ -1,4 +1,7 @@
++from sqlalchemy import inspect
++
+ from data import events, feedback, friendships, messages, participants, users
++from database import db
+ 
+ 
+ def call(app, fn, *args, **kwargs):
+@@ -279,3 +282,17 @@ def test_create_feedback_requires_reviewer_to_have_attended(app):
+     })
+     assert status == 403
+     assert rejected["success"] is False
++
++
++def test_event_location_is_stored_in_venue_column(app):
++    owner_id = create_user(app)[1]["data"]["id"]
++    status, body = create_event(app, owner_id, location="Court 1")
++    assert status == 201
++    assert body["data"]["location"] == "Court 1"
++    status, listed = call(app, events.list_events, location="court")
++    assert status == 200
++    assert [event["location"] for event in listed["data"]] == ["Court 1"]
++    with app.app_context():
++        columns = [column["name"] for column in inspect(db.engine).get_columns("events")]
++    assert "venue" in columns
++    assert "location" not in columns

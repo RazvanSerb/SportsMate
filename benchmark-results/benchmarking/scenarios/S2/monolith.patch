@@ -1,0 +1,89 @@
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 44a62df..fe73dd3 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -143,6 +143,7 @@ services:
+       TRUST_THRESHOLD: "3.0"
+       TRUST_DEFAULT_SCORE: "5.0"
+       TRUST_LOW_THRESHOLD: "3.0"
++      TRUST_SCORING_STRATEGY: weighted
+     # Postgres may not accept connections yet on first start.
+     restart: on-failure
+     networks:
+diff --git a/services/app.py b/services/app.py
+index f2bdd0b..c41cc5b 100644
+--- a/services/app.py
++++ b/services/app.py
+@@ -61,6 +61,9 @@ def create_app():
+     app.config["TRUST_ATTENDANCE_WEIGHT"] = float(os.environ.get("TRUST_ATTENDANCE_WEIGHT", "0.4"))
+     app.config["TRUST_FEEDBACK_WEIGHT"] = float(os.environ.get("TRUST_FEEDBACK_WEIGHT", "0.6"))
+     app.config["TRUST_LOW_THRESHOLD"] = float(os.environ.get("TRUST_LOW_THRESHOLD", "3.0"))
++    app.config["TRUST_SCORING_STRATEGY"] = os.environ.get("TRUST_SCORING_STRATEGY", "weighted")
++    if app.config["TRUST_SCORING_STRATEGY"] not in ("weighted", "attendance_only"):
++        raise ValueError(f"unknown trust score strategy: {app.config['TRUST_SCORING_STRATEGY']}")
+     app.config["MESSAGE_MAX_CHARS"] = int(os.environ.get("MESSAGE_MAX_CHARS", "1000"))
+     app.config["PRIVATE_CODE_MAX_ATTEMPTS"] = int(os.environ.get("PRIVATE_CODE_MAX_ATTEMPTS", "5"))
+     app.config["PRIVATE_CODE_WINDOW_SECONDS"] = int(os.environ.get("PRIVATE_CODE_WINDOW_SECONDS", "600"))
+diff --git a/services/tests/test_trust_service.py b/services/tests/test_trust_service.py
+index c442ac9..6331e7d 100644
+--- a/services/tests/test_trust_service.py
++++ b/services/tests/test_trust_service.py
+@@ -1,5 +1,8 @@
+ from datetime import datetime, timezone
+ 
++import pytest
++
++from app import create_app
+ from database import Event, EventParticipant, User, db
+ 
+ 
+@@ -151,3 +154,23 @@ def test_rejected_or_waitlisted_events_do_not_count_as_absences(client):
+     assert resp.get_json()["data"]["score"] == 5.0
+     resp = client.post("/trust-scores/3/recalculate")
+     assert resp.get_json()["data"]["score"] == 3.4
++
++
++def test_attendance_only_strategy_ignores_feedback(client, auth_headers, monkeypatch):
++    event_id = seed_event(client, {1: "attended", 2: "attended"})
++    client.post(
++        "/trust-scores/feedback",
++        json={"reviewee_id": 2, "event_id": event_id, "score": 1},
++        headers=auth_headers,
++    )
++    resp = client.post("/trust-scores/2/recalculate")
++    assert resp.get_json()["data"]["score"] == 2.6
++    client.application.config["TRUST_SCORING_STRATEGY"] = "attendance_only"
++    resp = client.post("/trust-scores/2/recalculate")
++    assert resp.get_json()["data"]["score"] == 5.0
++
++
++def test_unknown_scoring_strategy_is_rejected(monkeypatch):
++    monkeypatch.setenv("TRUST_SCORING_STRATEGY", "nope")
++    with pytest.raises(ValueError):
++        create_app()
+diff --git a/services/trust_service.py b/services/trust_service.py
+index 17a2111..e455973 100644
+--- a/services/trust_service.py
++++ b/services/trust_service.py
+@@ -29,6 +29,10 @@ def low_threshold():
+     return current_app.config["TRUST_LOW_THRESHOLD"]
+ 
+ 
++def scoring_strategy():
++    return current_app.config["TRUST_SCORING_STRATEGY"]
++
++
+ def read(result):
+     response, status = result
+     payload = response.get_json(silent=True)
+@@ -78,6 +82,10 @@ def avg_feedback(user_id):
+ def compute_score(user_id):
+     attendance = attendance_rate(user_id)
+     feedback_avg = avg_feedback(user_id)
++    if scoring_strategy() == "attendance_only":
++        if attendance is None:
++            return default_score()
++        return max(SCORE_MIN, min(SCORE_MAX, round(SCORE_MIN + (SCORE_MAX - SCORE_MIN) * attendance, 2)))
+     if attendance is None and feedback_avg is None:
+         return default_score()
+     attendance_component = (

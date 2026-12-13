@@ -1,0 +1,133 @@
+diff --git a/services/event-service/app.py b/services/event-service/app.py
+index 74833d0..24e15fd 100644
+--- a/services/event-service/app.py
++++ b/services/event-service/app.py
+@@ -120,6 +120,35 @@ def create_app():
+             dt = dt.replace(tzinfo=timezone.utc)
+         return dt
+ 
++    def _user_has_overlap(user_id, new_event):
++        try:
++            resp = _io_get(f"/users/{user_id}/events")
++        except requests.RequestException:
++            return False
++        if resp.status_code != 200:
++            return False
++        try:
++            new_start = _as_utc(new_event["start_time"])
++            new_end = _as_utc(new_event["end_time"])
++        except (KeyError, ValueError):
++            return False
++        new_id = new_event.get("id")
++        for ev in resp.json().get("data", []):
++            if new_id is not None and ev["id"] == new_id:
++                continue
++            if ev.get("status") == "completed":
++                continue
++            if ev.get("membership") in ("rejected", "no_show"):
++                continue
++            try:
++                start = _as_utc(ev["start_time"])
++                end = _as_utc(ev["end_time"])
++            except (KeyError, ValueError):
++                continue
++            if start < new_end and new_start < end:
++                return True
++        return False
++
+     def _viewer_friend_ids(viewer_id):
+         if viewer_id is None:
+             return set()
+@@ -163,6 +192,8 @@ def create_app():
+             return jsonify({"success": False, "error": "event is not open for joining"}), 409
+         if event["owner_id"] == user_id:
+             return jsonify({"success": False, "error": "owner cannot join their own event"}), 409
++        if _user_has_overlap(user_id, event):
++            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
+         score = _trust_score(user_id)
+         desired_status = "confirmed" if score is not None and score >= trust_threshold else "pending"
+         resp = _io_post(
+@@ -217,6 +248,8 @@ def create_app():
+         private_code = _clean_code(data.get("private_code"))
+         if visibility == "private" and not code_format.fullmatch(private_code):
+             return jsonify({"success": False, "error": "private events require a private_code of at least 6 letters or digits"}), 400
++        if _user_has_overlap(user_id, {"start_time": data["start_time"], "end_time": data["end_time"]}):
++            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
+         payload = {
+             "owner_id": user_id,
+             "sport": data["sport"],
+@@ -352,6 +385,8 @@ def create_app():
+             return jsonify({"success": False, "error": "event is not open for joining"}), 409
+         if event["owner_id"] == user_id:
+             return jsonify({"success": False, "error": "owner cannot join their own event"}), 409
++        if _user_has_overlap(user_id, event):
++            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
+         resp = _io_post(
+             f"/events/{event_id}/participants",
+             json={"user_id": user_id, "status": "confirmed"},
+@@ -680,6 +715,8 @@ def create_app():
+         )
+         if not match:
+             return jsonify({"success": False, "error": "no pending invitation for this event"}), 404
++        if _user_has_overlap(user_id, event):
++            return jsonify({"success": False, "error": "user already has an overlapping event"}), 409
+         try:
+             resp = _io_patch(
+                 f"/events/{event_id}/participants/{user_id}",
+@@ -816,6 +853,8 @@ def create_app():
+                 continue
+             if ev["owner_id"] == user_id:
+                 continue
++            if _user_has_overlap(user_id, ev):
++                continue
+             ev.pop("private_code", None)
+             out.append(ev)
+         out.sort(key=lambda e: (
+diff --git a/services/event-service/tests/test_event_service.py b/services/event-service/tests/test_event_service.py
+index 7046d40..dbc3f77 100644
+--- a/services/event-service/tests/test_event_service.py
++++ b/services/event-service/tests/test_event_service.py
+@@ -158,6 +158,8 @@ def _fake_event_io(statuses, event_status="open"):
+     def fake_get(url, timeout=None, **kw):
+         if url.endswith("/participants"):
+             return _FakeResp(200, {"data": [{"user_id": uid, "status": s} for uid, s in statuses.items()]})
++        if "/users/" in url:
++            return _FakeResp(200, {"data": []})
+         return _FakeResp(200, {"data": event})
+ 
+     def fake_write(url, json=None, timeout=None, **kw):
+@@ -215,6 +217,34 @@ def test_join_stays_pending_when_trust_service_is_unavailable(client, make_token
+     assert statuses == {2: "pending"}
+ 
+ 
++def test_naive_event_times_are_treated_as_utc(client, auth_headers, monkeypatch):
++    existing = {
++        "id": 1, "status": "open", "membership": "owner",
++        "start_time": "2099-01-01T10:00:00+00:00", "end_time": "2099-01-01T12:00:00+00:00",
++    }
++    monkeypatch.setattr(
++        app_module.requests, "get",
++        lambda url, timeout=None, **kw: _FakeResp(200, {"data": [existing]}),
++    )
++    monkeypatch.setattr(
++        app_module.requests, "post",
++        lambda url, json=None, timeout=None, **kw: _FakeResp(201, {"data": {"id": 2}}),
++    )
++    event = {"sport": "Tennis", "location": "Court", "max_players": 4}
++    resp = client.post(
++        "/events",
++        json={**event, "start_time": "2099-02-01T10:00:00", "end_time": "2099-02-01T12:00:00"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 201
++    resp = client.post(
++        "/events",
++        json={**event, "start_time": "2099-01-01T11:00:00", "end_time": "2099-01-01T13:00:00"},
++        headers=auth_headers,
++    )
++    assert resp.status_code == 409
++
++
+ def test_list_events_reports_invalid_filters(client, auth_headers, monkeypatch):
+     monkeypatch.setattr(
+         app_module.requests, "get",
