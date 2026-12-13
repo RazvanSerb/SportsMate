@@ -24,6 +24,8 @@ def create_event(data):
         return jsonify({"success": False, "error": "end_time must be after start_time"}), 400
     if not isinstance(data["max_players"], int) or data["max_players"] < 2:
         return jsonify({"success": False, "error": "max_players must be an integer >= 2"}), 400
+    if data.get("private_code") and Event.query.filter_by(private_code=data["private_code"]).first():
+        return jsonify({"success": False, "error": "private code already in use, generate another one"}), 409
     event = Event(
         owner_id=data["owner_id"],
         sport=data["sport"],
