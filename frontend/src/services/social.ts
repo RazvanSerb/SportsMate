@@ -11,11 +11,8 @@ export const socialService = {
     return api.get<ApiResponse<Friendship[]>>(`/friendships?user_id=${userId}`);
   },
 
-  sendFriendRequest(requesterId: number, addresseeId: number) {
-    return api.post<ApiResponse<Friendship>>('/friendships/request', {
-      requester_id: requesterId,
-      addressee_id: addresseeId,
-    });
+  sendFriendRequest(username: string) {
+    return api.post<ApiResponse<Friendship>>('/friendships/request', { username });
   },
 
   acceptFriendRequest(friendshipId: number) {

@@ -17,7 +17,6 @@ from scoring import create_strategy
 from social_service import social_bp
 from trust_repository import DatabaseTrustRepository
 from trust_service import trust_bp, SCORE_MIN, SCORE_MAX
-from data.users import users_bp
 
 def create_app(event_repository=None, trust_repository=None):
     app = Flask(__name__)
@@ -55,7 +54,7 @@ def create_app(event_repository=None, trust_repository=None):
             "poolclass": StaticPool,
         }
 
-    app.config["JWT_SECRET"] = os.environ.get("JWT_SECRET", "jwt_sportsmate_secret")
+    app.config["JWT_SECRET"] = os.environ["JWT_SECRET"]
     app.config["JWT_EXP_MINUTES"] = int(os.environ.get("JWT_EXP", "60"))
     app.config["REFRESH_SECRET"] = os.environ.get(
         "REFRESH_SECRET", app.config["JWT_SECRET"] + "_refresh"
@@ -70,6 +69,8 @@ def create_app(event_repository=None, trust_repository=None):
     app.config["TRUST_CB_FAILURE_THRESHOLD"] = int(os.environ.get("TRUST_CB_FAILURE_THRESHOLD", "3"))
     app.config["TRUST_CB_RESET_TIMEOUT"] = float(os.environ.get("TRUST_CB_RESET_TIMEOUT", "30"))
     app.config["MESSAGE_MAX_CHARS"] = int(os.environ.get("MESSAGE_MAX_CHARS", "1000"))
+    app.config["PRIVATE_CODE_MAX_ATTEMPTS"] = int(os.environ.get("PRIVATE_CODE_MAX_ATTEMPTS", "5"))
+    app.config["PRIVATE_CODE_WINDOW_SECONDS"] = int(os.environ.get("PRIVATE_CODE_WINDOW_SECONDS", "600"))
 
     app.extensions["event_repository"] = event_repository or DatabaseEventRepository()
     app.extensions["trust_repository"] = trust_repository or DatabaseTrustRepository()
@@ -95,7 +96,6 @@ def create_app(event_repository=None, trust_repository=None):
     app.register_blueprint(events_bp)
     app.register_blueprint(trust_bp)
     app.register_blueprint(social_bp)
-    app.register_blueprint(users_bp)
 
     @app.errorhandler(404)
     def not_found(e):

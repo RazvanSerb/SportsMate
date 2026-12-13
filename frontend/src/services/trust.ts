@@ -21,12 +21,12 @@ export const trustService = {
   },
 
   getUserFeedback(userId: number) {
-    return api.get<ApiResponse<Feedback[]>>(`/io/feedback/${userId}`);
+    return api.get<ApiResponse<Feedback[]>>(`/users/${userId}/feedback`);
   },
 
-  getReviewerFeedback(reviewerId: number, eventId?: number) {
+  getReviewerFeedback(_reviewerId: number, eventId?: number) {
     const qs = eventId ? `?event_id=${eventId}` : '';
-    return api.get<ApiResponse<Feedback[]>>(`/io/feedback/by-reviewer/${reviewerId}${qs}`);
+    return api.get<ApiResponse<Feedback[]>>(`/trust-scores/feedback/given${qs}`);
   },
 
   recalculate(userId: number) {
