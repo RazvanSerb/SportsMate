@@ -1,3 +1,6 @@
+from datetime import datetime, timezone, timedelta
+
+import jwt
 import pytest
 import requests
 
@@ -36,7 +39,12 @@ def _event(**overrides):
 
 
 def _headers(uid):
-    return {"X-User-Id": str(uid)}
+    payload = {
+        "uid": uid,
+        "iss": "sportsmate-auth",
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }
+    return {"Authorization": f"Bearer {jwt.encode(payload, 'test_jwt_secret', algorithm='HS256')}"}
 
 
 class _FakeResp:
@@ -212,20 +220,20 @@ def test_join_rejects_overlapping_event(trust):
 
 
 def test_private_join_uses_the_same_chain(trust):
-    repo = InMemoryEventRepository(events=[_event(visibility="private", private_code="abc")])
+    repo = InMemoryEventRepository(events=[_event(visibility="private", private_code="ABC234")])
     client = _client(repo)
-    resp = client.post("/events/join-private", json={"private_code": "abc"}, headers=_headers(ORGANIZER))
+    resp = client.post("/events/join-private", json={"private_code": "ABC234"}, headers=_headers(ORGANIZER))
     assert resp.status_code == 409
     assert resp.get_json()["error"] == "owner cannot join their own event"
-    resp = client.post("/events/join-private", json={"private_code": "abc"}, headers=_headers(PLAYER))
+    resp = client.post("/events/join-private", json={"private_code": "ABC234"}, headers=_headers(PLAYER))
     assert resp.status_code == 200
     assert repo.participants[7][PLAYER]["status"] == "confirmed"
 
 
 def test_join_private_rejects_public_event(trust):
-    repo = InMemoryEventRepository(events=[_event(private_code="abc")])
+    repo = InMemoryEventRepository(events=[_event(private_code="ABC234")])
     resp = _client(repo).post(
-        "/events/7/join-private", json={"private_code": "abc"}, headers=_headers(PLAYER),
+        "/events/7/join-private", json={"private_code": "ABC234"}, headers=_headers(PLAYER),
     )
     assert resp.status_code == 400
     assert resp.get_json()["error"] == "event is not private"

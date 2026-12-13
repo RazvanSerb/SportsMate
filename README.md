@@ -27,7 +27,7 @@ idp-sportsmate/
 | Service            | URL                     | Description           |
 |--------------------|-------------------------|-----------------------|
 | **Kong Gateway**   | `http://localhost:8000` | API Gateway (proxy)   |
-| **Kong Admin**     | `http://localhost:8001` | Kong admin API        |
+| **Kong Admin**     | not published           | Kong admin API        |
 | **PostgreSQL**     | `http://localhost:5432` | Database (internal)   |
 | **Adminer**        | `http://localhost:8080` | Database web UI       |
 | **Loki**           | `http://localhost:3100` | Log aggregation       |

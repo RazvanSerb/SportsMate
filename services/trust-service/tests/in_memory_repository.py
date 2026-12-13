@@ -26,6 +26,10 @@ class InMemoryTrustRepository(TrustRepository):
     def list_feedback(self, user_id):
         return _FakeResp(200, {"success": True, "data": list(self.feedback.get(user_id, []))})
 
+    def list_given_feedback(self, reviewer_id, params):
+        given = [f for items in self.feedback.values() for f in items if f.get("reviewer_id") == reviewer_id]
+        return _FakeResp(200, {"success": True, "data": given})
+
     def create_feedback(self, payload):
         self.feedback.setdefault(payload["reviewee_id"], []).append(dict(payload))
         return _FakeResp(201, {"success": True, "data": dict(payload)})

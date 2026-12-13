@@ -7,13 +7,37 @@ const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api';
 
 class ApiClient {
+  private refreshing: Promise<boolean> | null = null;
+
   private getToken(): string | null {
     return sessionStorage.getItem('access_token');
   }
 
+  // Concurrent requests share a single refresh call.
+  private refreshAccessToken(): Promise<boolean> {
+    if (!this.refreshing) {
+      this.refreshing = fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: sessionStorage.getItem('refresh_token') }),
+      })
+        .then(async (res) => {
+          if (!res.ok) return false;
+          sessionStorage.setItem('access_token', (await res.json()).data.access_token);
+          return true;
+        })
+        .catch(() => false)
+        .finally(() => {
+          this.refreshing = null;
+        });
+    }
+    return this.refreshing;
+  }
+
   private async request<T>(
     endpoint: string,
-    options: RequestInit = {}
+    options: RequestInit = {},
+    retry = true
   ): Promise<T> {
     const token = this.getToken();
     const headers: Record<string, string> = {
@@ -29,6 +53,16 @@ class ApiClient {
       ...options,
       headers,
     });
+
+    if (response.status === 401 && token && retry && !endpoint.startsWith('/auth/')) {
+      if (await this.refreshAccessToken()) {
+        return this.request<T>(endpoint, options, false);
+      }
+      sessionStorage.removeItem('access_token');
+      sessionStorage.removeItem('refresh_token');
+      sessionStorage.removeItem('user');
+      window.location.assign('/login');
+    }
 
     const data = await response.json();
 
