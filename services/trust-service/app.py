@@ -12,12 +12,15 @@ def create_app():
 
     service_name = os.environ.get("SERVICE_NAME", "trust-service")
     io_base_url = os.environ.get("IO_BASE_URL", "http://io-service:5000")
-    jwt_secret = os.environ.get("JWT_SECRET", "jwt_sportsmate_secret")
+    jwt_secret = os.environ["JWT_SECRET"]
     request_timeout = int(os.environ.get("HTTP_TIMEOUT", "10"))
     attendance_weight = float(os.environ.get("TRUST_ATTENDANCE_WEIGHT", "0.4"))
     feedback_weight = float(os.environ.get("TRUST_FEEDBACK_WEIGHT", "0.6"))
     default_score = float(os.environ.get("TRUST_DEFAULT_SCORE", "5.0"))
     low_threshold = float(os.environ.get("TRUST_LOW_THRESHOLD", "3.0"))
+    scoring_strategy_name = os.environ.get("TRUST_SCORING_STRATEGY", "weighted")
+    if scoring_strategy_name not in ("weighted", "attendance_only"):
+        raise ValueError(f"unknown trust score strategy: {scoring_strategy_name}")
     score_min = 1.0
     score_max = 5.0
 
@@ -57,12 +60,6 @@ def create_app():
                 return None, ("token expired", 401)
             except jwt.InvalidTokenError as e:
                 return None, (f"invalid token: {e}", 401)
-        header_uid = flask_request.headers.get("X-User-Id")
-        if header_uid:
-            try:
-                return int(header_uid), None
-            except ValueError:
-                return None, ("invalid X-User-Id header", 400)
         return None, ("authentication required", 401)
 
     def _io_get(path, **kwargs):
@@ -82,7 +79,8 @@ def create_app():
         if resp.status_code != 200:
             return None
         events = resp.json().get("data", [])
-        relevant = [e for e in events if e.get("status") == "completed"]
+        counted_states = {"attended", "confirmed", "no_show"}
+        relevant = [e for e in events if e.get("status") == "completed" and e.get("membership") in counted_states]
         if not relevant:
             return None
         present_states = {"attended", "confirmed"}
@@ -104,6 +102,10 @@ def create_app():
     def _compute_score(user_id):
         attendance = _attendance_rate(user_id)
         feedback = _avg_feedback(user_id)
+        if scoring_strategy_name == "attendance_only":
+            if attendance is None:
+                return default_score
+            return max(score_min, min(score_max, round(score_min + (score_max - score_min) * attendance, 2)))
         if attendance is None and feedback is None:
             return default_score
         attendance_component = (
@@ -188,11 +190,8 @@ def create_app():
                 "success": False,
                 "error": "attendance has not been marked yet by the organizer",
             }), 409
-        reviewee_status = next(
-            (p.get("status") for p in parts if p.get("user_id") == data["reviewee_id"]),
-            None,
-        )
-        if reviewee_status != "attended":
+        reviewee = next((p for p in parts if p.get("user_id") == data["reviewee_id"]), {})
+        if reviewee.get("status") != "attended" and reviewee.get("role") != "organizer":
             return jsonify({
                 "success": False,
                 "error": "can only rate participants who attended the event",
@@ -220,6 +219,20 @@ def create_app():
             f"feedback submitted by {reviewer_id} for {data['reviewee_id']} on event {data['event_id']} (score={data['score']})"
         )
         return jsonify({"success": True, "data": {"feedback": body["data"], "trust": recalc}}), 201
+
+    @app.route("/trust-scores/feedback/given", methods=["GET"])
+    def list_given_feedback():
+        reviewer_id, err = _current_user()
+        if err:
+            return jsonify({"success": False, "error": err[0]}), err[1]
+        try:
+            resp = _io_get(f"/feedback/by-reviewer/{reviewer_id}", params=flask_request.args)
+        except requests.RequestException as e:
+            app.logger.error(f"io-service unreachable: {e}")
+            return jsonify({"success": False, "error": "io-service unreachable"}), 503
+        if resp.status_code != 200:
+            return jsonify({"success": False, "error": "failed to load feedback"}), resp.status_code
+        return jsonify({"success": True, "data": resp.json().get("data", [])}), 200
 
     @app.route("/trust-scores/<int:user_id>/recalculate", methods=["POST"])
     def recalculate_user(user_id):

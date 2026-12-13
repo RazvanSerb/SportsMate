@@ -15,7 +15,7 @@ export function JoinPrivatePage() {
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
   const handleDigitChange = (index: number, value: string) => {
-    const digit = value.replace(/\D/g, '').slice(-1);
+    const digit = value.replace(/[^a-z0-9]/gi, '').slice(-1).toUpperCase();
     const newDigits = [...digits];
     newDigits[index] = digit;
     setDigits(newDigits);
@@ -32,7 +32,7 @@ export function JoinPrivatePage() {
 
   const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
     e.preventDefault();
-    const text = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
+    const text = e.clipboardData.getData('text').replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 6);
     const newDigits = ['', '', '', '', '', ''];
     for (let i = 0; i < text.length; i++) {
       newDigits[i] = text[i];
@@ -47,7 +47,7 @@ export function JoinPrivatePage() {
     const code = digits.join('');
 
     if (code.length < 6) {
-      setError('Please enter all 6 digits of the code.');
+      setError('Please enter all 6 characters of the code.');
       return;
     }
 
@@ -78,7 +78,7 @@ export function JoinPrivatePage() {
         <div className={styles.card}>
           <div className={styles.header}>
             <h1 className={styles.title}>Join Private</h1>
-            <p className={styles.subtitle}>Enter the 6-digit code shared by the organizer</p>
+            <p className={styles.subtitle}>Enter the 6-character code shared by the organizer</p>
           </div>
 
           {error && <div className={styles.error}>{error}</div>}
@@ -91,7 +91,7 @@ export function JoinPrivatePage() {
                   key={i}
                   ref={(el) => { inputRefs.current[i] = el; }}
                   type="text"
-                  inputMode="numeric"
+                  autoCapitalize="characters"
                   maxLength={1}
                   value={digit}
                   onChange={(e) => handleDigitChange(i, e.target.value)}
